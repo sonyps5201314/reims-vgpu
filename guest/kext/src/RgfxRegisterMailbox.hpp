@@ -15,6 +15,9 @@
  *   12    pending interrupt vectors, bit v for vector v: the host sets bits, the guest takes them
  *   16    RGFX_MAILBOX_GUEST_MAGIC while the guest waits for the host, else anything
  *   20    the guest's heartbeat: a count the guest steps while it waits for the host
+ *   24    the epoch the guest's device was published for, 0 while it has none yet, and
+ *         RGFX_MAILBOX_SERVED_SPENT once it was taken away (the guest's)
+ *   28    the host's heartbeat: a count the host steps while it serves the page
  *   64    RGFX_MAILBOX_SLOTS slots of RGFX_MAILBOX_SLOT_SIZE bytes: state, op, offset, value
  *
  * The page and the region behind it are RAM the guest's firmware set aside: until then they are
@@ -26,11 +29,22 @@
  * finds its magic gone takes it as the guest's restart: it lets the device go, and makes a new
  * one once the heartbeat steps again.
  *
+ * The device a guest publishes lives as long as the host's epoch it was published for. The guest
+ * takes it away, as a device pulled out, when the host's magic goes (the host stopped), when the
+ * epoch changes, or when the host's heartbeat stands still for RGFX_MAILBOX_HOST_GONE_NS (the
+ * host died); once its drivers have stopped it writes RGFX_MAILBOX_SERVED_SPENT at offset 24.
+ * It publishes no other device until it restarts: the kext drives one device a boot, its state
+ * kept for the kernel's life (RgfxAcceleratorContexts.cpp). A host that starts over a page whose
+ * magic is still there (its predecessor died) clears the magic, waits for offset 24 to leave
+ * the epoch it read there, and serves only while it reads 0; a host whose guest took the device
+ * away lets its device go and waits for the guest's restart, which writes 0.
+ *
  * A slot's state moves FREE -> CLAIMED (the guest, which then writes op, offset and value) ->
  * POSTED (the guest) -> BUSY (the host, as it takes it) -> DONE (the host, with a read's answer
  * in value) -> FREE (the guest, once it read the value). A guest that has waited past
- * RGFX_MAILBOX_TIMEOUT_NS for a POSTED slot takes it back (POSTED -> FREE): a read then answers
- * all ones, as a read nothing answers does on PCI, and a write is dropped. A BUSY slot is waited
+ * RGFX_MAILBOX_TIMEOUT_NS for a POSTED slot, or sees the host's magic go, takes it back
+ * (POSTED -> FREE): a read then answers all ones, as a read nothing answers does on PCI, and a
+ * write is dropped. A BUSY slot is waited
  * for however long the host takes: a STATUS write of 0 waits for the GPU's work. A slot the guest
  * finds FREE or CLAIMED while it waits was cleared by a host that started over the page: the
  * access answers all ones at once.
@@ -50,10 +64,14 @@
 #define RGFX_MAILBOX_GUEST_MAGIC 0x474D5652u /* "RVMG" */
 #define RGFX_MAILBOX_GUEST_OFFSET 16u
 #define RGFX_MAILBOX_HEARTBEAT_OFFSET 20u
+#define RGFX_MAILBOX_SERVED_OFFSET 24u
+#define RGFX_MAILBOX_SERVED_SPENT 0xffffffffu
+#define RGFX_MAILBOX_HOST_BEAT_OFFSET 28u
 #define RGFX_MAILBOX_SLOTS_OFFSET 64u
 #define RGFX_MAILBOX_SLOT_SIZE 16u
 #define RGFX_MAILBOX_SLOTS 32u
 #define RGFX_MAILBOX_TIMEOUT_NS 2000000000ull
+#define RGFX_MAILBOX_HOST_GONE_NS 5000000000ull
 
 enum : uint32_t {
 	kRgfxSlotFree = 0,
@@ -112,7 +130,9 @@ static inline uint32_t rgfxMailboxAccess(volatile uint8_t *page, uint32_t op, ui
 					__atomic_store_n(slot, kRgfxSlotFree, __ATOMIC_RELEASE);
 					return answer;
 				}
-				if (state == kRgfxSlotPosted && mach_absolute_time() > deadline) {
+				if (state == kRgfxSlotPosted &&
+				    (mach_absolute_time() > deadline ||
+				     __atomic_load_n(magic, __ATOMIC_ACQUIRE) != RGFX_MAILBOX_MAGIC)) {
 					expected = kRgfxSlotPosted;
 					if (__atomic_compare_exchange_n(slot, &expected, kRgfxSlotFree, false,
 					                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
