@@ -458,12 +458,31 @@ pub struct GraphicsConfig {
     /// display's on a device without a connected state, opens at the load, and a host's read of a
     /// display is black until then. A device made without it refuses a snapshot that has blocks.
     pub loads_snapshot: bool,
+    /// The host's memory the region lies in, where the guest's BAR 2 is memory the host gives
+    /// rather than the library's region the host maps into the guest ([`RegionMemory`]); `None`
+    /// is the region in memory of the library's or the platform's.
+    pub region_memory: Option<RegionMemory>,
     /// For the tests: the refresh rate of each display where the device has no window, in
     /// thousandths of a hertz, in place of the headless modes' 60 Hz; `None` is 60 Hz. Each
     /// display's refresh thread paces its refreshes by it from its start.
     #[cfg(test)]
     pub(crate) headless_refresh_mhz: Option<u32>,
 }
+
+/// The host's memory a graphics device's region lies in ([`GraphicsConfig::region_memory`]), for
+/// a hypervisor that maps no memory of a process's into the guest but whose host shares the
+/// guest's RAM (VMware): the guest's BAR 2 is RAM of its own the host reaches, and the region is
+/// that RAM. Its first byte, page-aligned, followed by [`reims_vgpu_graphics::REGION_SIZE`] bytes
+/// and, on a device with a connected state, the scanouts' tail of `RGFX_SCANOUTS_SPAN` bytes, all
+/// mapped readable and writable until the process exits and reached by nothing else of the
+/// process while the device lives. The device zeroes them as it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionMemory(pub *mut u8);
+
+// SAFETY: an address only the device reaches (the type's doc).
+unsafe impl Send for RegionMemory {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for RegionMemory {}
 
 /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -883,9 +902,24 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
                 None => 0,
             };
-            let region = (platform.graphics_region(size, tail))
-                .or_else(|| Region::with_tail(size, tail))
-                .ok_or(Error::HostResources)?;
+            let region = match config.region_memory {
+                Some(RegionMemory(base)) => {
+                    if base.is_null() || base.addr() % 4096 != 0 {
+                        return Err(Error::InvalidArgument);
+                    }
+                    // SAFETY: the host's contract (`RegionMemory`): `size + tail` bytes from the
+                    // page-aligned `base`, mapped read-write until the process exits and reached
+                    // by nothing else of it; zeroed here, as `Region::over_with_tail` takes them.
+                    unsafe {
+                        std::ptr::write_bytes(base, 0, size + tail);
+                        Region::over_with_tail(base, size, tail, Box::new(()))
+                    }
+                }
+                None => {
+                    (platform.graphics_region(size, tail)).or_else(|| Region::with_tail(size, tail))
+                }
+            }
+            .ok_or(Error::HostResources)?;
             let region = Arc::new(region);
             // The guest's RAM, as much of it as the host maps: the working set a GPU that shares
             // the CPU's memory answers follows it (`device_info`'s `lane_working_set`), it bounds

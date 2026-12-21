@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use reims_vgpu::{
     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GuestArch,
-    PoolAddFn, PoolConfig, PoolRemoveFn, RawDoorbell, Refused, ScanoutWrittenFn,
+    PoolAddFn, PoolConfig, PoolRemoveFn, RawDoorbell, Refused, RegionMemory, ScanoutWrittenFn,
 };
 #[cfg(not(windows))]
 use reims_vgpu::{DoorbellAt, GraphicsRouteDoorbellFn};
@@ -490,6 +490,17 @@ pub struct RvgGraphicsDeviceConfig {
     /// with 0 refuses a snapshot whose guest holds GPU memory. Refused (RVG_ERR_INVALID_ARGUMENT):
     /// any other value.
     pub loads_snapshot: u32,
+    /// Where the guest's BAR 2 is memory the host gives rather than the region the library makes
+    /// for the host to map into the guest (VMware, whose hypervisor maps no memory of a process's
+    /// into the guest, and whose host shares the guest's RAM): the host's memory the region lies
+    /// in, its first byte, page-aligned, followed by the region's bytes
+    /// (rvg_graphics_device_region's size) and, with `connected_displays`, the scanouts'
+    /// (rvg_graphics_device_scanouts's size), all mapped readable and writable until the process
+    /// exits and touched by nothing else of the host's while the device lives. The create zeroes
+    /// them, and rvg_graphics_device_region and rvg_graphics_device_scanouts answer them. NULL is
+    /// the library's own memory, as a host built before this field, whose `struct_size` ends
+    /// before it, has. Refused (RVG_ERR_INVALID_ARGUMENT): memory that is not page-aligned.
+    pub region_memory: *mut c_void,
 }
 
 // SAFETY: repr(C), a u32 first; pointers and u32s.
@@ -690,6 +701,7 @@ unsafe fn create(
         headless_modes,
         connected_displays: (c.connected_displays != 0).then_some(c.connected_displays),
         loads_snapshot,
+        region_memory: (!c.region_memory.is_null()).then(|| RegionMemory(c.region_memory.cast())),
     };
     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
         Ok(d) => {

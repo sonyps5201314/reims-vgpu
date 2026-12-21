@@ -52,7 +52,7 @@ pub use graphics::gpu_check::run as check_gpu;
 pub use graphics::{
     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn,
     GraphicsRouteDoorbellFn, GraphicsVideo, GraphicsVideoSession, GuestArch, LET_GO_BOUND,
-    PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
+    PlanePages, RegionMemory, ScanoutWrittenFn, VideoDecode, VideoPlane,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use graphics::{VideoLanding, video_landing_check};
