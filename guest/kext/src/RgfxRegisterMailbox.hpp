@@ -13,14 +13,27 @@
  *   4     version, RGFX_MAILBOX_VERSION
  *   8     the host's epoch: a new value at each host start
  *   12    pending interrupt vectors, bit v for vector v: the host sets bits, the guest takes them
+ *   16    RGFX_MAILBOX_GUEST_MAGIC while the guest waits for the host, else anything
+ *   20    the guest's heartbeat: a count the guest steps while it waits for the host
  *   64    RGFX_MAILBOX_SLOTS slots of RGFX_MAILBOX_SLOT_SIZE bytes: state, op, offset, value
+ *
+ * The page and the region behind it are RAM the guest's firmware set aside: until then they are
+ * the guest's own memory. So the host writes nothing there, and makes no region there, before
+ * it has seen the guest's heartbeat step under the guest's magic, which only a guest that set
+ * them aside writes; bytes an earlier boot left behind do not step. The guest clears the magic
+ * at its start, so a magic another boot's host left is never taken for a host serving this one,
+ * and steps the heartbeat for as long as it runs, so a host started later finds it. A host that
+ * finds its magic gone takes it as the guest's restart: it lets the device go, and makes a new
+ * one once the heartbeat steps again.
  *
  * A slot's state moves FREE -> CLAIMED (the guest, which then writes op, offset and value) ->
  * POSTED (the guest) -> BUSY (the host, as it takes it) -> DONE (the host, with a read's answer
  * in value) -> FREE (the guest, once it read the value). A guest that has waited past
  * RGFX_MAILBOX_TIMEOUT_NS for a POSTED slot takes it back (POSTED -> FREE): a read then answers
  * all ones, as a read nothing answers does on PCI, and a write is dropped. A BUSY slot is waited
- * for however long the host takes: a STATUS write of 0 waits for the GPU's work.
+ * for however long the host takes: a STATUS write of 0 waits for the GPU's work. A slot the guest
+ * finds FREE or CLAIMED while it waits was cleared by a host that started over the page: the
+ * access answers all ones at once.
  */
 
 #ifndef RGFX_REGISTER_MAILBOX_HPP
@@ -34,6 +47,9 @@
 #define RGFX_MAILBOX_VERSION_OFFSET 4u
 #define RGFX_MAILBOX_EPOCH_OFFSET 8u
 #define RGFX_MAILBOX_PENDING_OFFSET 12u
+#define RGFX_MAILBOX_GUEST_MAGIC 0x474D5652u /* "RVMG" */
+#define RGFX_MAILBOX_GUEST_OFFSET 16u
+#define RGFX_MAILBOX_HEARTBEAT_OFFSET 20u
 #define RGFX_MAILBOX_SLOTS_OFFSET 64u
 #define RGFX_MAILBOX_SLOT_SIZE 16u
 #define RGFX_MAILBOX_SLOTS 32u
@@ -102,6 +118,8 @@ static inline uint32_t rgfxMailboxAccess(volatile uint8_t *page, uint32_t op, ui
 					                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 						return 0xffffffffu;
 				}
+				if (state != kRgfxSlotPosted && state != kRgfxSlotBusy)
+					return 0xffffffffu;
 				rgfxMailboxPause();
 			}
 		}
