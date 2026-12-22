@@ -675,6 +675,49 @@ fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec
     rates
 }
 
+/// A display without a window offers first the mode the host sets while the device runs
+/// ([`GraphicsDevice::set_headless_mode`]), taken as the config's headless mode is, at the rate
+/// it offered: the guest is told with one `DISPLAY_CHANGED`, a mode it offers already tells it
+/// nothing, and frames are of the new mode; a display at or past the count is refused, and so is
+/// one with a window, its window open or closed
+#[test]
+fn a_headless_display_offers_the_mode_the_host_sets() {
+    let device = headless_of(1, GraphicsCallbacks::default());
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let first = |guest: &mut Guest| listed_modes(&device, guest)[0];
+    assert_eq!(first(&mut guest), [1920, 1080, 60_000]);
+    device.set_headless_mode(0, 2560, 1441).unwrap();
+    let changed = next_event(&mut guest, RGFX_EVT_DISPLAY_CHANGED);
+    let changed = RgfxDisplayChanged::read_from_bytes(&changed).unwrap();
+    assert_eq!(changed.display, 0);
+    assert_eq!(first(&mut guest), [2560, 1440, 60_000]);
+    let frame = device.display_frame_at(0, 0).unwrap().expect("a frame");
+    assert_eq!(frame.size(), (2560, 1440));
+    drop(frame);
+    device.set_headless_mode(0, 2560, 1440).unwrap();
+    assert!(
+        guest.quiet_for(100),
+        "no DISPLAY_CHANGED for the mode it offers"
+    );
+    assert!(matches!(
+        device.set_headless_mode(1, 1280, 720),
+        Err(Error::InvalidArgument)
+    ));
+    let (windowed, _platform) = windowed();
+    assert!(matches!(
+        windowed.set_headless_mode(0, 1280, 720),
+        Err(Error::InvalidArgument)
+    ));
+    // Display 1 has a window, closed while the display is unplugged: refused all the same.
+    let unplugged = plugged_of(2, 0b01);
+    assert!(unplugged.window_of(1).is_none());
+    assert!(matches!(
+        unplugged.set_headless_mode(1, 1280, 720),
+        Err(Error::InvalidArgument)
+    ));
+}
+
 /// A borderless window whose whole points come to a column less than its screen's pixels (1706
 /// points at 1.5 on a 2560 × 1440 screen) offers its guest the screen's own size first; the same
 /// window titled offers its own, to the step

@@ -461,7 +461,8 @@ Everything a host can set that shapes what the library does, beside the guest's 
 - **The config**: the device's callbacks, how many displays it has (1 to 4), each display's window
   (its callbacks and the mode it opens at), or with no window the mode its displays offer
   (`headless_mode_width` and `_height`, or each display's own in `headless_modes`, at 60 Hz: no host
-  screen shows them to set the rate), the guest's RAM with the files behind it, through which the
+  screen shows them to set the rate; `rvg_graphics_device_set_headless_mode` offers another while
+  the device runs, for a host that shows the display in a window of its own), the guest's RAM with the files behind it, through which the
   GPU reaches an app's no-copy memory in the guest's own pages and, on a host GPU that shares the
   CPU's memory, set the device's `recommendedMaxWorkingSetSize` (three quarters of that RAM, at most
   the host GPU's answer), and the guest's architecture, which the device's

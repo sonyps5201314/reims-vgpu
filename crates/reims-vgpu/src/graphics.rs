@@ -1872,6 +1872,45 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
+    /// Offers `width` × `height` first on display `display`, which shows no window, in place of
+    /// the mode it offers: at first its config's headless mode ([`GraphicsConfig::headless_mode`],
+    /// or its own of [`GraphicsConfig::headless_modes`]), taken as that is (the width rounded down
+    /// to a multiple of 16, the height to even, a 0 in either 1920 × 1080), at the rate and scale
+    /// it offers. A host that shows the display in a window of its own sets it as that window
+    /// resizes. Where what the display offers changes, the guest is told at its next refresh with
+    /// `DISPLAY_CHANGED`, as at a window's resize, and the host's frames are of the new mode from
+    /// then on ([`Self::display_frame_at`]); a mode it offers already changes nothing. Any thread,
+    /// the host's lock held or not; waits for nothing and calls back never.
+    /// [`Error::InvalidArgument`] for a display at or past the device's count, and for one with a
+    /// window ([`GraphicsConfig::window`], [`GraphicsConfig::display_windows`]), open or not,
+    /// whose mode is the window's size.
+    pub fn set_headless_mode(&self, display: u32, width: u16, height: u16) -> Result<(), Error> {
+        entry::run(|| {
+            let plugs = &self.plugs;
+            let _one_at_a_time = plugs.lock.lock();
+            let at = display as usize;
+            let slot = plugs.slots.get(at).ok_or(Error::InvalidArgument)?;
+            if plugs.configs.get(at).is_some_and(Option::is_some) {
+                return Err(Error::InvalidArgument);
+            }
+            let offered = slot.slot.screen().mode();
+            let asked = headless_mode(Some((width, height)));
+            let mode = Mode {
+                width: asked.width,
+                height: asked.height,
+                ..offered
+            };
+            if mode != offered {
+                let headless = HeadlessScreen {
+                    shown: Arc::clone(&slot.shown),
+                    mode,
+                };
+                drop(slot.slot.swap(Arc::new(headless), &slot.shown));
+            }
+            Ok(())
+        })
+    }
+
     /// Opens display `at`'s window, where the device has windows, and gives the display's screen
     /// to it, told what the guest last told the display ([`ScreenSlot::swap`]). At a load, `told`
     /// is the mode the guest was told of it before the save, the window's size then, which it opens

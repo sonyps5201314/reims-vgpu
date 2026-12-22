@@ -1245,6 +1245,27 @@ RvgStatus rvg_graphics_device_set_display_connected(RvgGraphicsDevice *device,
                                                     uint32_t display,
                                                     uint32_t connected);
 
+// Offers `width` x `height` first on display `display`, which shows no window, in place of the
+// mode it offers: at first its config's headless mode (RvgGraphicsDeviceConfig's
+// `headless_mode_width` and `headless_mode_height`, or its own of `headless_modes`), taken as
+// that is (the width rounded down to a multiple of 16, the height to even, a 0 in either 1920 x
+// 1080), at the rate it offers. A host that shows the display in a window of its own (VMware's
+// console, for one) calls it as that window resizes. Where what the display offers changes, the
+// guest is told at the display's next refresh (DISPLAY_CHANGED), as at a window's resize, and
+// asks for the displays again; the frames are of the new mode from then on
+// (rvg_graphics_device_display_frame_at). A mode the display offers already changes nothing.
+// Refused (RVG_ERR_INVALID_ARGUMENT): a display at or past the device's count, and one with a
+// window (RvgGraphicsDeviceConfig's `window` or `display_windows`), open or not, whose mode is
+// the window's size. On any thread, the host's lock held or not: waits for nothing. Calls back:
+// never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle.
+RvgStatus rvg_graphics_device_set_headless_mode(RvgGraphicsDevice *device,
+                                                uint32_t display,
+                                                uint16_t width,
+                                                uint16_t height);
+
 // A 32-bit read of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET; offsets with no register
 // read 0. On any thread, the vCPU's included. Calls back: never.
 //
