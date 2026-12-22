@@ -131,7 +131,8 @@ static void check_graphics(void) {
                                NULL,
                                NULL};
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     graphics_raised = 0;
     graphics_moved = 0;
@@ -262,7 +263,8 @@ static void check_displays(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     CHECK(d != NULL);
@@ -394,7 +396,8 @@ static void check_snapshot(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     CHECK(d != NULL);
@@ -540,7 +543,8 @@ static void check_memory_files(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
     /* The library holds its own duplicate: the host may close its descriptor. */
