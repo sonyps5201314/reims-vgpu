@@ -142,7 +142,11 @@ fn a_device_lays_its_region_in_the_memory_the_host_gives() {
     assert_eq!(region_size, reims_vgpu_graphics::REGION_SIZE);
     // SAFETY: the page above, which the create zeroed.
     unsafe {
-        assert!(std::slice::from_raw_parts(middle, 4096).iter().all(|&b| b == 0));
+        assert!(
+            std::slice::from_raw_parts(middle, 4096)
+                .iter()
+                .all(|&b| b == 0)
+        );
         assert_eq!(
             rvg_graphics_device_mmio_read(device, 0),
             reims_vgpu_graphics::wire::RGFX_MAGIC
