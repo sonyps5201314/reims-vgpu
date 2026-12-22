@@ -15,8 +15,9 @@
  *   12    pending interrupt vectors, bit v for vector v: the host sets bits, the guest takes them
  *   16    RGFX_MAILBOX_GUEST_MAGIC while the guest waits for the host, else anything
  *   20    the guest's heartbeat: a count the guest steps while it waits for the host
- *   24    the epoch the guest's device was published for, 0 while it has none yet, and
- *         RGFX_MAILBOX_SERVED_SPENT once it was taken away (the guest's)
+ *   24    the epoch the guest's device was published for, 0 while it has none yet,
+ *         RGFX_MAILBOX_SERVED_SPENT once it was taken away, and RGFX_MAILBOX_SERVED_LATE where
+ *         the guest found no host before its WindowServer started (the guest's)
  *   28    the host's heartbeat: a count the host steps while it serves the page
  *   32    how long, in microseconds, the guest's thread that takes the pending vectors spins on
  *         them after it took some, before it sleeps (0: it sleeps at once): the host's, which it
@@ -42,6 +43,14 @@
  * magic is still there (its predecessor died) clears the magic, waits for offset 24 to leave
  * the epoch it read there, and serves only while it reads 0; a host whose guest took the device
  * away lets its device go and waits for the guest's restart, which writes 0.
+ *
+ * A guest publishes the device only for a host it found before its WindowServer started: one
+ * whose WindowServer runs writes RGFX_MAILBOX_SERVED_LATE at offset 24 instead, and publishes
+ * none until it restarts, as for a device taken away. macOS's WindowServer takes a GPU that
+ * arrives while it runs, at the login window as on the desktop, as a fatal error (macOS 26.7.3:
+ * an assertion on its display presents), which a QEMU guest, whose device is there from its
+ * first instruction, never meets. A host that reads it lets any device it made go and waits for
+ * the guest's restart.
  *
  * A slot's state moves FREE -> CLAIMED (the guest, which then writes op, offset and value) ->
  * POSTED (the guest) -> BUSY (the host, as it takes it) -> DONE (the host, with a read's answer
@@ -70,6 +79,7 @@
 #define RGFX_MAILBOX_HEARTBEAT_OFFSET 20u
 #define RGFX_MAILBOX_SERVED_OFFSET 24u
 #define RGFX_MAILBOX_SERVED_SPENT 0xffffffffu
+#define RGFX_MAILBOX_SERVED_LATE 0xfffffffeu
 #define RGFX_MAILBOX_HOST_BEAT_OFFSET 28u
 #define RGFX_MAILBOX_SPIN_OFFSET 32u
 #define RGFX_MAILBOX_SLOTS_OFFSET 64u
