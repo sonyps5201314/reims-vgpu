@@ -18,6 +18,10 @@
  *   24    the epoch the guest's device was published for, 0 while it has none yet, and
  *         RGFX_MAILBOX_SERVED_SPENT once it was taken away (the guest's)
  *   28    the host's heartbeat: a count the host steps while it serves the page
+ *   32    how long, in microseconds, the guest's thread that takes the pending vectors spins on
+ *         them after it took some, before it sleeps (0: it sleeps at once): the host's, which it
+ *         may change while it serves. A guest's sleep ends on its timer, whose tick may be far
+ *         longer than the host's answer (about 0.5 ms on VMware on Windows)
  *   64    RGFX_MAILBOX_SLOTS slots of RGFX_MAILBOX_SLOT_SIZE bytes: state, op, offset, value
  *
  * The page and the region behind it are RAM the guest's firmware set aside: until then they are
@@ -67,6 +71,7 @@
 #define RGFX_MAILBOX_SERVED_OFFSET 24u
 #define RGFX_MAILBOX_SERVED_SPENT 0xffffffffu
 #define RGFX_MAILBOX_HOST_BEAT_OFFSET 28u
+#define RGFX_MAILBOX_SPIN_OFFSET 32u
 #define RGFX_MAILBOX_SLOTS_OFFSET 64u
 #define RGFX_MAILBOX_SLOT_SIZE 16u
 #define RGFX_MAILBOX_SLOTS 32u
