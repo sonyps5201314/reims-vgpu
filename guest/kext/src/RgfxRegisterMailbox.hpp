@@ -88,6 +88,31 @@
 #define RGFX_MAILBOX_TIMEOUT_NS 2000000000ull
 #define RGFX_MAILBOX_HOST_GONE_NS 5000000000ull
 
+/* The host advertises the VMware-backdoor fast path at this offset: when the field's high 16 bits are
+ * RGFX_MAILBOX_BACKDOOR_READY, its low 16 bits are the backdoor command number, and a register access
+ * is a synchronous port I/O carried out in the host's handler on this vCPU thread, with no slot and no
+ * host poll (the in-process backend, host/reims-vmware-host/src/{mailbox,vmx}.rs). The field is 0 while
+ * the host offers no backdoor (a remote host, or one whose vmx it could not verify) and on a host that
+ * does not know this field: the guest then uses the slot protocol below, which every host serves. */
+#define RGFX_MAILBOX_BACKDOOR_OFFSET 40u
+#define RGFX_MAILBOX_BACKDOOR_READY 0x4244u /* "BD" in the field's high 16 bits */
+
+/* The backdoor's own protocol, mirrored from host/reims-vmware-host/src/vmx.rs (keep the two in step).
+ * In: eax = magic, ecx low 16 = command, ecx high 16 = op, ebx = register offset, esi = a write's
+ * value; `in eax, dx` with dx = port. Out: eax = a read's value (or HELLO's reply), ebx =
+ * RGFX_BDOOR_STATUS_PREFIX | a status code. An unregistered command leaves ebx unchanged and answers
+ * eax all ones, so the prefix tells our handler's answer from a command that is not ours. */
+#define RGFX_BDOOR_MAGIC 0x564D5868u
+#define RGFX_BDOOR_PORT 0x5658u
+#define RGFX_BDOOR_OP_READ 0u
+#define RGFX_BDOOR_OP_WRITE 1u
+#define RGFX_BDOOR_OP_POLL 2u
+#define RGFX_BDOOR_OP_HELLO 3u
+#define RGFX_BDOOR_STATUS_PREFIX 0x52564D00u
+#define RGFX_BDOOR_STATUS_MASK 0xFFFFFF00u
+#define RGFX_BDOOR_ST_OK 0u
+#define RGFX_BDOOR_ST_DEFERRED 1u
+
 enum : uint32_t {
 	kRgfxSlotFree = 0,
 	kRgfxSlotClaimed = 1,
@@ -116,6 +141,77 @@ static inline void rgfxMailboxPause()
 #endif
 }
 
+#if defined(__x86_64__)
+/* The VMware backdoor, carried out in the host's handler on this vCPU thread. On macOS the compiler
+ * keeps %rbx for itself (it mistakes it for the PIC register, Radar 7304232), so %rbx is saved on the
+ * stack and passed through this struct rather than a "b" constraint, as open-vm-tools' Backdoor_InOut
+ * does (open-vm-tools/lib/backdoor/backdoorGcc64.c). Fields are 64-bit so the moves are movq; only the
+ * low 32 bits carry the protocol. */
+typedef struct {
+	uint64_t rax, rbx, rcx, rdx, rsi;
+} RgfxBackdoorRegs;
+
+static inline void rgfxBackdoorInOut(RgfxBackdoorRegs *r)
+{
+	uint64_t dummy;
+	__asm__ __volatile__("pushq %%rbx"           "\n\t"
+	                     "pushq %%rax"           "\n\t"
+	                     "movq 32(%%rax), %%rsi" "\n\t"
+	                     "movq 24(%%rax), %%rdx" "\n\t"
+	                     "movq 16(%%rax), %%rcx" "\n\t"
+	                     "movq  8(%%rax), %%rbx" "\n\t"
+	                     "movq   (%%rax), %%rax" "\n\t"
+	                     "inl %%dx, %%eax"       "\n\t" /* NB: there is no inq */
+	                     "xchgq %%rax, (%%rsp)"  "\n\t"
+	                     "movq %%rsi, 32(%%rax)" "\n\t"
+	                     "movq %%rdx, 24(%%rax)" "\n\t"
+	                     "movq %%rcx, 16(%%rax)" "\n\t"
+	                     "movq %%rbx,  8(%%rax)" "\n\t"
+	                     "popq          (%%rax)" "\n\t"
+	                     "popq %%rbx"            "\n\t"
+	                     : "=a"(dummy)
+	                     : "0"(r)
+	                     : "rcx", "rdx", "rsi", "memory");
+}
+
+/* One backdoor register command. Returns the host handler's eax; *status gets ebx (the prefix and a
+ * status code where our handler ran, or the unchanged offset where the command is not ours). */
+static inline uint32_t rgfxBackdoorCall(uint32_t cmd, uint32_t op, uint32_t offset, uint32_t value,
+                                        uint32_t *status)
+{
+	RgfxBackdoorRegs r;
+	r.rax = RGFX_BDOOR_MAGIC;
+	r.rbx = offset;
+	r.rcx = (op << 16) | (cmd & 0xFFFFu);
+	r.rdx = RGFX_BDOOR_PORT;
+	r.rsi = value;
+	rgfxBackdoorInOut(&r);
+	*status = static_cast<uint32_t>(r.rbx);
+	return static_cast<uint32_t>(r.rax);
+}
+
+/* A register access over the backdoor. On success it writes a read's value (0 for a write) to *out and
+ * returns true; where the command did not answer ours (a teardown race) it returns false and the
+ * caller falls back to the slot protocol. A STATUS write of 0 the host defers to a thread of its own
+ * and answers DEFERRED; the guest polls until it is done, as the slot path waits on a BUSY slot. */
+static inline bool rgfxBackdoorAccess(uint32_t cmd, uint32_t op, uint32_t offset, uint32_t value,
+                                      uint32_t *out)
+{
+	uint32_t status = 0;
+	uint32_t answer = rgfxBackdoorCall(cmd, op, offset, value, &status);
+	if ((status & RGFX_BDOOR_STATUS_MASK) != RGFX_BDOOR_STATUS_PREFIX)
+		return false;
+	while ((status & 0xFFu) == RGFX_BDOOR_ST_DEFERRED) {
+		rgfxMailboxPause();
+		answer = rgfxBackdoorCall(cmd, RGFX_BDOOR_OP_POLL, 0, 0, &status);
+		if ((status & RGFX_BDOOR_STATUS_MASK) != RGFX_BDOOR_STATUS_PREFIX)
+			return false;
+	}
+	*out = op == RGFX_BDOOR_OP_WRITE ? 0u : answer;
+	return true;
+}
+#endif /* __x86_64__ */
+
 /* One register access through the mailbox page `page` (rgfxMailboxRead/Write below). */
 static inline uint32_t rgfxMailboxAccess(volatile uint8_t *page, uint32_t op, uint32_t offset,
                                          uint32_t value)
@@ -123,6 +219,20 @@ static inline uint32_t rgfxMailboxAccess(volatile uint8_t *page, uint32_t op, ui
 	volatile uint32_t *magic = reinterpret_cast<volatile uint32_t *>(page + RGFX_MAILBOX_MAGIC_OFFSET);
 	if (__atomic_load_n(magic, __ATOMIC_ACQUIRE) != RGFX_MAILBOX_MAGIC)
 		return 0xffffffffu;
+#if defined(__x86_64__)
+	/* Fast path: where the host offers its backdoor, a register access is one synchronous port I/O into
+	 * its handler on this vCPU thread, with no slot and no host poll. The offer (and so the command) is
+	 * per host epoch: a new host clears it, and advertises again once it serves. */
+	volatile uint32_t *advert = reinterpret_cast<volatile uint32_t *>(page + RGFX_MAILBOX_BACKDOOR_OFFSET);
+	uint32_t offer = __atomic_load_n(advert, __ATOMIC_ACQUIRE);
+	if ((offer >> 16) == RGFX_MAILBOX_BACKDOOR_READY) {
+		uint32_t bop = op == kRgfxMailboxWrite ? RGFX_BDOOR_OP_WRITE : RGFX_BDOOR_OP_READ;
+		uint32_t out = 0xffffffffu;
+		if (rgfxBackdoorAccess(offer & 0xFFFFu, bop, offset, value, &out))
+			return out;
+		/* The command did not answer ours (a host tearing down): fall through to the slot protocol. */
+	}
+#endif
 	uint64_t timeout = 0;
 	nanoseconds_to_absolutetime(RGFX_MAILBOX_TIMEOUT_NS, &timeout);
 	const uint64_t deadline = mach_absolute_time() + timeout;
