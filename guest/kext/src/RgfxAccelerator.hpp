@@ -876,6 +876,9 @@ private:
 	IOService *hevcEncoder = nullptr;
 	IOMemoryMap *registerMap;
 	volatile UInt8 *registers;
+	// BAR 0 is a mailbox page in the guest's RAM that the host answers register accesses in, not
+	// the device's registers (the VMware port, RgfxRegisterMailbox.hpp).
+	bool mailbox;
 	IODeviceMemory *region;
 	UInt64 regionSize;
 

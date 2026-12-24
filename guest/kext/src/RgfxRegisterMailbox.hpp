@@ -1,0 +1,125 @@
+/*
+ * RgfxRegisterMailbox: BAR 0 where it is RAM rather than the device's registers, as on VMware,
+ * whose hypervisor maps no device of a host process's into the guest but whose host shares the
+ * guest's RAM. The IOPCIDevice that stands for the device there says so with the property
+ * kRgfxMailboxProperty; its BAR 0 is a page of RAM the guest and the host both reach, and each
+ * register access is a request in one of the page's slots, which the host carries out on the
+ * device (rvg_graphics_device_mmio_read and _write_taking) and answers. A thread's accesses keep
+ * their order, each waiting for its answer, as a read or a non-posted write of MMIO does; the
+ * host takes the slots of several threads as it finds them.
+ *
+ * The page (all little-endian u32):
+ *   0     magic, RGFX_MAILBOX_MAGIC once the host serves the page, else anything
+ *   4     version, RGFX_MAILBOX_VERSION
+ *   8     the host's epoch: a new value at each host start
+ *   12    pending interrupt vectors, bit v for vector v: the host sets bits, the guest takes them
+ *   64    RGFX_MAILBOX_SLOTS slots of RGFX_MAILBOX_SLOT_SIZE bytes: state, op, offset, value
+ *
+ * A slot's state moves FREE -> CLAIMED (the guest, which then writes op, offset and value) ->
+ * POSTED (the guest) -> BUSY (the host, as it takes it) -> DONE (the host, with a read's answer
+ * in value) -> FREE (the guest, once it read the value). A guest that has waited past
+ * RGFX_MAILBOX_TIMEOUT_NS for a POSTED slot takes it back (POSTED -> FREE): a read then answers
+ * all ones, as a read nothing answers does on PCI, and a write is dropped. A BUSY slot is waited
+ * for however long the host takes: a STATUS write of 0 waits for the GPU's work.
+ */
+
+#ifndef RGFX_REGISTER_MAILBOX_HPP
+#define RGFX_REGISTER_MAILBOX_HPP
+
+#include <stdint.h>
+
+#define RGFX_MAILBOX_MAGIC 0x574D5652u /* "RVMW" */
+#define RGFX_MAILBOX_VERSION 1u
+#define RGFX_MAILBOX_MAGIC_OFFSET 0u
+#define RGFX_MAILBOX_VERSION_OFFSET 4u
+#define RGFX_MAILBOX_EPOCH_OFFSET 8u
+#define RGFX_MAILBOX_PENDING_OFFSET 12u
+#define RGFX_MAILBOX_SLOTS_OFFSET 64u
+#define RGFX_MAILBOX_SLOT_SIZE 16u
+#define RGFX_MAILBOX_SLOTS 32u
+#define RGFX_MAILBOX_TIMEOUT_NS 2000000000ull
+
+enum : uint32_t {
+	kRgfxSlotFree = 0,
+	kRgfxSlotClaimed = 1,
+	kRgfxSlotPosted = 2,
+	kRgfxSlotBusy = 3,
+	kRgfxSlotDone = 4,
+};
+
+enum : uint32_t {
+	kRgfxMailboxRead = 0,
+	kRgfxMailboxWrite = 1,
+};
+
+/* The IOPCIDevice property that says BAR 0 is the mailbox page. */
+#define kRgfxMailboxProperty "RgfxRegisterMailbox"
+
+#if defined(KERNEL)
+#include <kern/clock.h>
+
+static inline void rgfxMailboxPause()
+{
+#if defined(__x86_64__)
+	__builtin_ia32_pause();
+#else
+	__asm__ volatile("yield");
+#endif
+}
+
+/* One register access through the mailbox page `page` (rgfxMailboxRead/Write below). */
+static inline uint32_t rgfxMailboxAccess(volatile uint8_t *page, uint32_t op, uint32_t offset,
+                                         uint32_t value)
+{
+	volatile uint32_t *magic = reinterpret_cast<volatile uint32_t *>(page + RGFX_MAILBOX_MAGIC_OFFSET);
+	if (__atomic_load_n(magic, __ATOMIC_ACQUIRE) != RGFX_MAILBOX_MAGIC)
+		return 0xffffffffu;
+	uint64_t timeout = 0;
+	nanoseconds_to_absolutetime(RGFX_MAILBOX_TIMEOUT_NS, &timeout);
+	const uint64_t deadline = mach_absolute_time() + timeout;
+	for (;;) {
+		for (uint32_t i = 0; i < RGFX_MAILBOX_SLOTS; i++) {
+			volatile uint32_t *slot = reinterpret_cast<volatile uint32_t *>(
+			    page + RGFX_MAILBOX_SLOTS_OFFSET + i * RGFX_MAILBOX_SLOT_SIZE);
+			uint32_t expected = kRgfxSlotFree;
+			if (!__atomic_compare_exchange_n(slot, &expected, kRgfxSlotClaimed, false,
+			                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+				continue;
+			slot[1] = op;
+			slot[2] = offset;
+			slot[3] = value;
+			__atomic_store_n(slot, kRgfxSlotPosted, __ATOMIC_RELEASE);
+			for (;;) {
+				const uint32_t state = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+				if (state == kRgfxSlotDone) {
+					const uint32_t answer = slot[3];
+					__atomic_store_n(slot, kRgfxSlotFree, __ATOMIC_RELEASE);
+					return answer;
+				}
+				if (state == kRgfxSlotPosted && mach_absolute_time() > deadline) {
+					expected = kRgfxSlotPosted;
+					if (__atomic_compare_exchange_n(slot, &expected, kRgfxSlotFree, false,
+					                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+						return 0xffffffffu;
+				}
+				rgfxMailboxPause();
+			}
+		}
+		if (mach_absolute_time() > deadline)
+			return 0xffffffffu;
+		rgfxMailboxPause();
+	}
+}
+
+static inline uint32_t rgfxMailboxRead(volatile uint8_t *page, uint32_t offset)
+{
+	return rgfxMailboxAccess(page, kRgfxMailboxRead, offset, 0);
+}
+
+static inline void rgfxMailboxWrite(volatile uint8_t *page, uint32_t offset, uint32_t value)
+{
+	rgfxMailboxAccess(page, kRgfxMailboxWrite, offset, value);
+}
+#endif /* KERNEL */
+
+#endif /* RGFX_REGISTER_MAILBOX_HPP */
