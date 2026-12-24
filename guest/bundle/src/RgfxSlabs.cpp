@@ -118,13 +118,20 @@ void RgfxRegionSlabSource::give(const Memory &memory)
 
 bool RgfxRegionSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap *out)
 {
-	RgfxCreated created = m_serializer.createHeapOverHostMemory(memory.size, options,
-	                                                            kHeapTypePlacement,
-	                                                            memory.regionOffset);
+	// At the host's address where its device keeps a pin only in a block it knows (THE HOST'S
+	// ADDRESSES), which goes back nowhere, else at the process's pick.
+	RgfxCreated created =
+	    m_serializer.pagesLater()
+	        ? m_serializer.createHeapOverHostMemoryAtHostAddress(memory.size, options,
+	                                                             kHeapTypePlacement,
+	                                                             memory.regionOffset)
+	        : m_serializer.createHeapOverHostMemory(memory.size, options, kHeapTypePlacement,
+	                                                memory.regionOffset);
 	if (created.obj_id == 0 || m_serializer.refused(created))
 		return false; // no address left, or the device never got it
 	out->objId = created.obj_id;
 	out->gpuAddress = created.gpu_address;
+	out->ownsAddress = !created.sharesAddress;
 	return true;
 }
 

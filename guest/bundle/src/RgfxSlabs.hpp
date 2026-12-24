@@ -73,6 +73,15 @@
  * behind it, so a buffer past its longest block, or one it has no block for, is nil, as Metal's
  * newBuffer is where the memory runs out; else the region's.
  *
+ * THE HOST'S ADDRESSES. A region slab's heap lies at the process's pick, its buffers at it plus
+ * their offsets, except where the device took RGFX_FEATURE_IMPORT_ADDRESSES_LATER
+ * (RgfxSerializer::pagesLater): the device that takes it (metal2vulkan-runtime's, VMware's host
+ * among those that have no pool) keeps a pinned address only in a block it knows, which the
+ * region is not, so a heap at a pick would lie where the device places it, and a GPU read through
+ * the pick, an argument buffer's or a gpuAddress a shader takes, fault. There the heap's
+ * HEAP_OVER_HOST_MEMORY names no address, and its create asks the one the host placed it at
+ * (RgfxSerializer::createHeapOverHostMemoryAtHostAddress), which goes back nowhere at its drop.
+ *
  * THE FALLBACKS, in order, where a buffer finds no room in its class's slabs: a new slab; then,
  * once the source had no memory for one, the process's own empty, cached and doomed slabs let go,
  * the slabs other threads (the background's among them) were giving back at that moment waited for,

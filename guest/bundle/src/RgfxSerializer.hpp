@@ -482,6 +482,16 @@ public:
 	                                     uint64_t region_offset,
 	                                     uint64_t align = kDefaultAddressAlign);
 
+	/// As createHeapOverHostMemory, with no GPU address of the context's: the message names 0,
+	/// and the host makes the heap where its device places it, which a device that keeps a pinned
+	/// address only in a block it knows (RGFX_FEATURE_IMPORT_ADDRESSES_LATER's, pagesLater) does
+	/// for any heap over the region, whatever the pick. The create asks the heap's address
+	/// (PAGES_BUFFER_ADDRESS) and waits for the answer: a heap made lies at the host's address
+	/// (`sharesAddress`, none to give back), its buffers at it plus their offsets. One refused, or
+	/// whose address no answer gives, is no object, its id destroyed.
+	RgfxCreated createHeapOverHostMemoryAtHostAddress(uint64_t size_bytes, uint32_t options,
+	                                                  int32_t heap_type, uint64_t region_offset);
+
 	/// A Shared heap over `size_bytes` of the Shared pool's block the process holds at
 	/// `pool_offset` (HEAP_OVER_POOL, where the device took RGFX_FEATURE_POOL).
 	RgfxCreated createHeapOverPool(uint64_t size_bytes, uint32_t options, int32_t heap_type,
