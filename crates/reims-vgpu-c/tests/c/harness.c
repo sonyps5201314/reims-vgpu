@@ -310,12 +310,14 @@ static void check_displays(void) {
         rvg_graphics_device_display_frame_at(d, 2, &count, &frame, &shown, &width, &height),
         RVG_ERR_INVALID_ARGUMENT);
     CHECK(width == 0 && height == 0);
-    CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 1, 1366, 768), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 1, 1367, 768), RVG_OK);
     count = 0;
     CHECK_STATUS(
         rvg_graphics_device_display_frame_at(d, 1, &count, &frame, &shown, &width, &height),
         RVG_OK);
-    CHECK(frame != NULL && width == 1360 && height == 768);
+    /* The width down to 16 where the device draws a surface in place over its pages (a GPU of
+     * the host's memory), else to even. */
+    CHECK(frame != NULL && (width == 1360 || width == 1366) && height == 768);
     rvg_display_frame_release(frame);
     CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 2, 1366, 768), RVG_ERR_INVALID_ARGUMENT);
     CHECK_STATUS(rvg_graphics_device_set_headless_mode(NULL, 0, 1366, 768),
