@@ -677,7 +677,7 @@ fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec
 
 /// A display without a window offers first the mode the host sets while the device runs
 /// ([`GraphicsDevice::set_headless_mode`]), taken as the config's headless mode is but for the
-/// width, which a device that draws no surface in place rounds to even alone, at the rate
+/// width, which it rounds to even alone, as the height, at the rate
 /// it offered: the guest is told with one `DISPLAY_CHANGED`, a mode it offers already tells it
 /// nothing, and frames are of the new mode; a display at or past the count is refused, and so is
 /// one with a window, its window open or closed
@@ -701,8 +701,7 @@ fn a_headless_display_offers_the_mode_the_host_sets() {
         guest.quiet_for(100),
         "no DISPLAY_CHANGED for the mode it offers"
     );
-    // The test platform draws no surface in place: the width is rounded to even alone, as the
-    // height, not down to a multiple of 16.
+    // The width is rounded to even alone, as the height, not down to a multiple of 16.
     device.set_headless_mode(0, 2059, 1373).unwrap();
     next_event(&mut guest, RGFX_EVT_DISPLAY_CHANGED);
     assert_eq!(first(&mut guest), [2058, 1372, 60_000]);

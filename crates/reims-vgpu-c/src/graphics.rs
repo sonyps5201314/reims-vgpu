@@ -1063,9 +1063,9 @@ pub unsafe extern "C" fn rvg_graphics_device_set_display_connected(
 /// mode it offers: at first its config's headless mode (RvgGraphicsDeviceConfig's
 /// `headless_mode_width` and `headless_mode_height`, or its own of `headless_modes`), taken as
 /// that is (the width rounded down to a multiple of 16, the height to even, a 0 in either 1920 x
-/// 1080), at the rate it offers. The width set here is rounded down to a multiple of 16 only
-/// where the device draws a guest surface in place over its pages (a GPU whose memory is the
-/// host's), else to even, as the height: a window of the host's is then filled to its last
+/// 1080), at the rate it offers. The width set here is rounded down to even, as the height (no
+/// GPU draws a guest surface in place under VMware, so the window's 16-pixel step buys nothing
+/// there): a window of the host's is then filled to its last
 /// pixel, or its last but one. A host that shows the display in a window of its own (VMware's
 /// console, for one) calls it as that window resizes. Where what the display offers changes, the
 /// guest is told at the display's next refresh (DISPLAY_CHANGED), as at a window's resize, and

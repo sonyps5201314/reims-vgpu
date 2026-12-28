@@ -1182,8 +1182,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // A platform whose device makes a shape's image in place over its surface's pages
             // has each new shape ask for one first (`ApiPlatform::shapes_in_place`,
             // `decode::surface_cache::shapes`, "In place").
-            let shapes_in_place = in_place.shapes_in_place(&gpu_device);
-            if shapes_in_place {
+            if in_place.shapes_in_place(&gpu_device) {
                 let memory = in_place.pages_memory_kind(&gpu_device);
                 let (platform, asked) = (Arc::clone(&in_place), in_place);
                 decoder.set_surface_in_place(
@@ -1587,10 +1586,6 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     desktop,
                     presented: control.presented.clone(),
                     lock: Mutex::new(()),
-                    set_width_step: match shapes_in_place {
-                        true => geometry::MODE_WIDTH_STEP,
-                        false => geometry::MODE_HEIGHT_STEP,
-                    },
                 },
                 device,
                 cursors,
@@ -1881,10 +1876,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// the mode it offers: at first its config's headless mode ([`GraphicsConfig::headless_mode`],
     /// or its own of [`GraphicsConfig::headless_modes`]), taken as that is (the width rounded down
     /// to a multiple of 16, the height to even, a 0 in either 1920 × 1080), at the rate and scale
-    /// it offers. The width set here is rounded down to a multiple of 16 only where the device
-    /// draws a guest surface in place over its pages, else to even, as the height
-    /// ([`Plugs::set_width_step`]): a host's own window of the display, such as VMware's console,
-    /// is then filled to its last pixel, or its last but one, with no black beside the image.
+    /// it offers. The width set here is rounded down to even, as the height ([`set_mode`]): a
+    /// host's own window of the display, such as VMware's console, is then filled to its last
+    /// pixel, or its last but one, with no black beside the image.
     /// A host that shows the display in a window of its own sets it as that window
     /// resizes. Where what the display offers changes, the guest is told at its next refresh with
     /// `DISPLAY_CHANGED`, as at a window's resize, and the host's frames are of the new mode from
@@ -1903,7 +1897,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 return Err(Error::InvalidArgument);
             }
             let offered = slot.slot.screen().mode();
-            let asked = set_mode(width, height, plugs.set_width_step);
+            let asked = set_mode(width, height);
             let mode = Mode {
                 width: asked.width,
                 height: asked.height,
@@ -8243,11 +8237,22 @@ fn headless_mode(asked: Option<(u16, u16)>) -> Mode {
     }
 }
 
-/// The mode [`GraphicsDevice::set_headless_mode`] offers for `width` × `height`: the width rounded
-/// down to a multiple of `width_step` ([`Plugs::set_width_step`]), the height to a multiple of
-/// [`geometry::MODE_HEIGHT_STEP`] (a side below its step kept), [`FALLBACK_MODE`]'s where either
-/// is 0, at [`FALLBACK_MODE`]'s 60 Hz and with no scale.
-fn set_mode(width: u16, height: u16, width_step: u64) -> Mode {
+/// The mode [`GraphicsDevice::set_headless_mode`] offers for `width` × `height`: each side rounded
+/// down to a multiple of [`geometry::MODE_HEIGHT_STEP`], so a HiDPI mode still halves (a side
+/// below the step kept), [`FALLBACK_MODE`]'s where either is 0, at [`FALLBACK_MODE`]'s 60 Hz and
+/// with no scale.
+///
+/// The width is not rounded to [`geometry::MODE_WIDTH_STEP`] as a window's mode is: that step
+/// keeps a desktop surface's rows on whole 64-byte lines so that a GPU of unified memory may draw
+/// it in place over its pages, and the one host that sets a mode here, VMware Workstation on
+/// Windows, draws none in place. Measured on its Intel UHD (13900HX, 8086:a788) under a macOS
+/// 26.7.5 guest (2026-12-29): over a boot, a login and a few minutes of Safari, Finder and System
+/// Settings, no shape was made in place or moved there at a console of 1440 or of 1446 pixels
+/// wide; the refusals were no-pages, pitch (1920 × 1080 and 3840 × 2160 among them, multiples of
+/// 16), image-memory, render-reach and unsettled. The step only left up to 15 black columns beside
+/// the image in VMware's console.
+fn set_mode(width: u16, height: u16) -> Mode {
+    let width_step = geometry::MODE_HEIGHT_STEP;
     if width == 0 || height == 0 {
         return FALLBACK_MODE;
     }
@@ -8567,12 +8572,6 @@ struct Plugs<P: ApiPlatform> {
     presented: Vec<Arc<Presented<P>>>,
     /// Held through a plug or an unplug, so they run one at a time.
     lock: Mutex<()>,
-    /// The pixels the width of a mode the host sets ([`GraphicsDevice::set_headless_mode`]) is
-    /// rounded down to a multiple of: [`geometry::MODE_WIDTH_STEP`] where the device draws a guest
-    /// surface in place over its pages (`ApiPlatform::shapes_in_place`), which wants each row to
-    /// start and end on a 64-byte line (`geometry`'s module doc); elsewhere, where every surface
-    /// is a copy anyway, [`geometry::MODE_HEIGHT_STEP`] alone, so a HiDPI mode still halves.
-    set_width_step: u64,
 }
 
 impl WindowScreen {
