@@ -757,6 +757,48 @@ fn a_headless_display_offers_the_mode_the_host_sets() {
     ));
 }
 
+/// The rate a host sets for a display without a window while the device runs
+/// ([`GraphicsDevice::set_headless_refresh`]) is the one the display offers first, before 120 and
+/// 60 Hz where they are below it; the guest is told of each change, the size stays, and a mode
+/// set later keeps the rate.
+#[test]
+fn a_headless_display_refreshes_at_the_rate_the_host_sets() {
+    let device = headless_of(1, GraphicsCallbacks::default());
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    assert_eq!(listed_rates(&device, &mut guest), [60_000]);
+    for (rate, offered) in [
+        (240_000, &[240_000, 120_000, 60_000][..]),
+        (120_000, &[120_000, 60_000]),
+        (59_940, &[59_940]),
+        (144_000, &[144_000, 120_000, 60_000]),
+    ] {
+        device.set_headless_refresh(0, rate).unwrap();
+        next_event(&mut guest, RGFX_EVT_DISPLAY_CHANGED);
+        assert_eq!(listed_rates(&device, &mut guest), offered);
+        assert_eq!(listed_modes(&device, &mut guest)[0], [1920, 1080, rate]);
+    }
+    device.set_headless_refresh(0, 144_000).unwrap();
+    assert!(
+        guest.quiet_for(100),
+        "no DISPLAY_CHANGED for the rate it offers"
+    );
+    device.set_headless_mode(0, 2560, 1440).unwrap();
+    next_event(&mut guest, RGFX_EVT_DISPLAY_CHANGED);
+    assert_eq!(listed_modes(&device, &mut guest)[0], [2560, 1440, 144_000]);
+    for (display, rate) in [(0, 999), (0, 1_000_001), (1, 60_000)] {
+        assert!(matches!(
+            device.set_headless_refresh(display, rate),
+            Err(Error::InvalidArgument)
+        ));
+    }
+    let (windowed, _platform) = windowed();
+    assert!(matches!(
+        windowed.set_headless_refresh(0, 120_000),
+        Err(Error::InvalidArgument)
+    ));
+}
+
 /// A window's game takes no pointer of a guest that stands still at the hide's first move, with
 /// nothing else on its ring: typing's hide, whose cursor the guest shows once it goes on, drives
 /// nothing, and a game's hide drives the guest's mouse once the guest has answered for the settle

@@ -324,6 +324,11 @@ static void check_displays(void) {
     CHECK_STATUS(rvg_graphics_device_set_headless_mode(d, 2, 1366, 768), RVG_ERR_INVALID_ARGUMENT);
     CHECK_STATUS(rvg_graphics_device_set_headless_mode(NULL, 0, 1366, 768),
                  RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 1, 120000), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 1, 999), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(d, 2, 60000), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_set_headless_refresh(NULL, 0, 60000),
+                 RVG_ERR_INVALID_ARGUMENT);
     /* Without a connected state: no scanouts, never open, no plug. */
     uint64_t scanouts_size = 7;
     CHECK(rvg_graphics_device_scanouts(d, &scanouts_size) == NULL && scanouts_size == 0);
