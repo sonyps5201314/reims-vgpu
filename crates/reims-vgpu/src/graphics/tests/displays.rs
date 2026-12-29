@@ -759,11 +759,15 @@ fn a_headless_display_offers_the_mode_the_host_sets() {
 
 /// The rate a host sets for a display without a window while the device runs
 /// ([`GraphicsDevice::set_headless_refresh`]) is the one the display offers first, before 120 and
-/// 60 Hz where they are below it; the guest is told of each change, the size stays, and a mode
+/// 60 Hz where they are below it, to a guest that took `DISPLAY_RATE`; the guest is told of each change, the size stays, and a mode
 /// set later keeps the rate.
 #[test]
 fn a_headless_display_refreshes_at_the_rate_the_host_sets() {
     let device = headless_of(1, GraphicsCallbacks::default());
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+    );
     device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
     let mut guest = Guest::new(&device);
     assert_eq!(listed_rates(&device, &mut guest), [60_000]);
