@@ -1137,6 +1137,29 @@ pub unsafe extern "C" fn rvg_graphics_device_set_headless_mode(
     })
 }
 
+/// Refreshes display `display`, which shows no window, at `refresh_mhz` thousandths of a hertz in
+/// place of the rate it offers (60 Hz at first): the rate of the host's screen that the host's own
+/// window of the display is on. The display offers its sizes at that rate first, and then at those
+/// of 120 and 60 Hz below it. Its size stays, and rvg_graphics_device_set_headless_mode keeps the
+/// rate. The guest is told as there; the rate it offers already changes nothing. Refused
+/// (RVG_ERR_INVALID_ARGUMENT): a rate below 1000 or above 1000000, and the displays
+/// rvg_graphics_device_set_headless_mode refuses. On any thread, the host's lock held or not: waits
+/// for nothing. Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_set_headless_refresh(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    refresh_mhz: u32,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        unsafe { pool_call(device, |d| d.set_headless_refresh(display, refresh_mhz)) }
+    })
+}
+
 /// A 32-bit read of BAR 0 at `offset`, below RVG_GRAPHICS_MSIX_OFFSET; offsets with no register
 /// read 0. On any thread, the vCPU's included. Calls back: never.
 ///

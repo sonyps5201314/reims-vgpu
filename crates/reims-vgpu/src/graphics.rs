@@ -1994,29 +1994,58 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// whose mode is the window's size.
     pub fn set_headless_mode(&self, display: u32, width: u16, height: u16) -> Result<(), Error> {
         entry::run(|| {
-            let plugs = &self.plugs;
-            let _one_at_a_time = plugs.lock.lock();
-            let at = display as usize;
-            let slot = plugs.slots.get(at).ok_or(Error::InvalidArgument)?;
-            if plugs.configs.get(at).is_some_and(Option::is_some) {
-                return Err(Error::InvalidArgument);
-            }
-            let offered = slot.slot.screen().mode();
             let asked = set_mode(width, height);
-            let mode = Mode {
+            self.change_headless(display, |offered| Mode {
                 width: asked.width,
                 height: asked.height,
                 ..offered
-            };
-            if mode != offered {
-                let headless = HeadlessScreen {
-                    shown: Arc::clone(&slot.shown),
-                    mode,
-                };
-                drop(slot.slot.swap(Arc::new(headless), &slot.shown));
-            }
-            Ok(())
+            })
         })
+    }
+
+    /// Refreshes display `display`, which shows no window, at `refresh_mhz` thousandths of a
+    /// hertz in place of the rate it offers (60 Hz at first): the rate of the host's screen that
+    /// a host's own window of the display is on, from 1 to 1000 Hz. The display offers its sizes
+    /// at that rate first and then at those of 120 and 60 Hz below it ([`headless_rates`]). Its
+    /// size stays, and [`Self::set_headless_mode`] keeps the rate. The guest is told as there; the
+    /// rate it offers already changes nothing. [`Error::InvalidArgument`] for a rate out of that
+    /// range, and for the displays [`Self::set_headless_mode`] refuses.
+    pub fn set_headless_refresh(&self, display: u32, refresh_mhz: u32) -> Result<(), Error> {
+        entry::run(|| {
+            if !(1_000..=1_000_000).contains(&refresh_mhz) {
+                return Err(Error::InvalidArgument);
+            }
+            self.change_headless(display, |offered| Mode {
+                refresh_mhz,
+                ..offered
+            })
+        })
+    }
+
+    /// Offers on display `display`, which shows no window, the mode `change` makes of the one it
+    /// offers, where that is another.
+    fn change_headless(
+        &self,
+        display: u32,
+        change: impl FnOnce(Mode) -> Mode,
+    ) -> Result<(), Error> {
+        let plugs = &self.plugs;
+        let _one_at_a_time = plugs.lock.lock();
+        let at = display as usize;
+        let slot = plugs.slots.get(at).ok_or(Error::InvalidArgument)?;
+        if plugs.configs.get(at).is_some_and(Option::is_some) {
+            return Err(Error::InvalidArgument);
+        }
+        let offered = slot.slot.screen().mode();
+        let mode = change(offered);
+        if mode != offered {
+            let headless = HeadlessScreen {
+                shown: Arc::clone(&slot.shown),
+                mode,
+            };
+            drop(slot.slot.swap(Arc::new(headless), &slot.shown));
+        }
+        Ok(())
     }
 
     /// Opens display `at`'s window, where the device has windows, and gives the display's screen
@@ -8598,9 +8627,22 @@ fn set_mode(width: u16, height: u16) -> Mode {
     }
 }
 
+/// The other rates a display without a window offers beside `refresh_mhz`, its own: 120 and 60 Hz
+/// where they are below it, for a guest whose user would rather have fewer frames.
+fn headless_rates(refresh_mhz: u32) -> Vec<u32> {
+    [120_000, 60_000]
+        .into_iter()
+        .filter(|&rate| rate < refresh_mhz)
+        .collect()
+}
+
 impl Screen for HeadlessScreen {
     fn mode(&self) -> Mode {
         self.mode
+    }
+
+    fn rates(&self) -> Vec<u32> {
+        headless_rates(self.mode.refresh_mhz)
     }
 
     fn scanout(&self, scanout: Option<Scanout>) {
