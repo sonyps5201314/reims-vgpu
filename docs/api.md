@@ -236,17 +236,19 @@ exit, again as they change (on a thread of its own, which the process's first de
 lives as long as the process, and which looks once a minute: lines that hold a new kind are written
 at the next look, ones whose counts alone grew ten minutes after the last; so the log of a host
 killed or crashed has every kind counted up to a minute before, with a count at most ten minutes
-old), and when the host asks: `rvg_write_counts`, on any thread, gives them to the log's writer
-before it returns, where they changed since the library last wrote them, and the writer's thread
-puts them on stderr then, so the caller waits for no disk. It takes no handle, since the counts are the
-process's, and waits for no thread of the library's. QEMU calls it, under the BQL, when its device's
-`x-write-counts` property is set to true over QMP, which `reims-ctl report` does on a running VM
-before it zips QEMU's log, so the zip has the counts as of the report. Each call also writes the
-library's build line, `reims-vgpu: build <commit> on metal2vulkan <commit>`, the lines of each
-window's late frames ([conventions.md](conventions.md), "The late frames"), and, where the call
-before it was 2 to 60 s earlier, the pacing line of the span between them
-([conventions.md](conventions.md), "The pacing line"), for which it reads each of the process's
-threads' CPU time; `reims-ctl report` calls it twice, 10 s apart.
+old; the look also writes a line of the frames each window showed late since the look before, where one
+was 50 ms late or many were a little, as `rvg_quiesce_for_exit` does), and when the host asks:
+`rvg_write_counts`, on any thread, gives them to the log's writer before it returns, where they
+changed since the library last wrote them, and the writer's thread puts them on stderr then, so the
+caller waits for no disk. It takes no handle, since the counts are the process's, and waits for no
+thread of the library's. QEMU calls it, under the BQL, when its device's `x-write-counts` property
+is set to true over QMP, which `reims-ctl report` does on a running VM before it zips QEMU's log, so
+the zip has the counts as of the report. Each call also writes the library's build line,
+`reims-vgpu: build <commit> on metal2vulkan <commit>`, the lines of each window's late frames
+([conventions.md](conventions.md), "The late frames"), and, where the call before it was 2 to 60 s
+earlier, the pacing line of the span between them ([conventions.md](conventions.md), "The pacing
+line"), for which it reads each of the process's threads' CPU time; `reims-ctl report` calls it
+twice, 10 s apart.
 
 ### The GPU check
 
@@ -270,7 +272,7 @@ draw-reads-its-target: not run: the pipeline of add_fragment was refused (0 ms)
 `texture-over-imported-buffer` only says what it finds, for whoever looks into a wrong
 `texture-over-large-buffer`, and counts neither as right nor as wrong. A check's name is written
 before the check runs, so one that crashes the process or hangs is the last name there. No check
-starts once the ones before it took 20 s, and the first to lose the device ends the run. The
+starts once the ones before it took 60 s, and the first to lose the device ends the run. The
 photo-sized picture's takes 447 MiB of the GPU's memory for its time, and doesn't run where the
 process may hold less than twice that. The checks are in `reims-vgpu`'s `graphics::gpu_check`. A
 host calls it in a process of its own, with a limit on its time: QEMU does for

@@ -1,9 +1,11 @@
 //! The tests of `scripts/internal/land.py`, which lands finished branches, `dispatch.sh`, which sends
-//! its jobs, `tidy_disk.py`, which cleans up after them, `dev-env.sh`, which their builds run in,
-//! `test-archive.sh`, which runs the tests on the cards, `mini-base.sh`, which the Windows ones start
-//! from, and `windows-tests.sh`, which runs those: `land_test.py`, `dispatch_test.py`,
-//! `tidy_disk_test.py`, `dev_env_test.py`, `test_archive_test.py`, `mini_base_test.py` and
-//! `windows_tests_test.py` beside them.
+//! its jobs, `tidy_disk.py`, which cleans up after them, `keep_qemu.py`, which keeps the commits of
+//! QEMU that branches name, `dev-env.sh`, which their builds run in, `test-archive.sh`, which runs
+//! the tests on the cards, `mini-base.sh`, which the Windows ones start from, `windows-tests.sh`,
+//! which runs those, and `rootstock_pin.py`, which moves Rootstock's release: `land_test.py`,
+//! `dispatch_test.py`, `tidy_disk_test.py`, `keep_qemu_test.py`, `dev_env_test.py`,
+//! `test_archive_test.py`, `mini_base_test.py`, `windows_tests_test.py` and `rootstock_pin_test.py`
+//! beside them.
 
 use std::{io, process::Command};
 
@@ -29,6 +31,12 @@ fn a_tidied_disk_keeps_what_is_needed() -> io::Result<()> {
     passes("tidy_disk_test.py")
 }
 
+/// A commit of QEMU that a branch names outlives the clone it was made in.
+#[test]
+fn a_named_commit_of_qemu_is_kept() -> io::Result<()> {
+    passes("keep_qemu_test.py")
+}
+
 /// A job that has a home of its own builds through the machine's one store of kache.
 #[test]
 fn a_build_keeps_to_the_machines_store() -> io::Result<()> {
@@ -51,6 +59,13 @@ fn a_seeded_build_is_of_its_own_code() -> io::Result<()> {
 #[test]
 fn a_windows_run_sees_what_its_tests_leave() -> io::Result<()> {
     passes("windows_tests_test.py")
+}
+
+/// Rootstock's pin moves to a published release alone, whose archive is what its SHA256SUMS says and
+/// whose monitor is of our QEMU's version.
+#[test]
+fn rootstocks_pin_is_a_release_that_goes_with_our_qemu() -> io::Result<()> {
+    passes("rootstock_pin_test.py")
 }
 
 /// The Python test `name` of the scripts passes.

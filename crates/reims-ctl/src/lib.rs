@@ -17,6 +17,7 @@ mod awake;
 mod bluetooth_address;
 mod bluetooth_advertising;
 mod bluetooth_sharing;
+mod bridge;
 #[cfg(test)]
 mod build_stamp;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -65,6 +66,7 @@ mod release;
 mod rename;
 mod resize;
 mod restore;
+mod rootstock;
 mod runtime;
 mod screen;
 #[cfg(any(target_os = "linux", all(test, unix)))]

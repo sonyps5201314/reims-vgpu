@@ -9,13 +9,17 @@
 //!   arguments give it, which their addresses there don't tell. QEMU maps the VM's whole memory for
 //!   them, the GPU's memory that reims-vgpu lends the guest among it, so what they are, their IOMMU
 //!   group and how much memory QEMU may lock decide whether it can;
+//! - **the processor** ([`processor`]), on a Linux host: which one it is to the last digit, its
+//!   microcode, what it can do and which of its cores are of which kind, as what runs an arm64 VM on
+//!   an x86-64 host goes by all of them;
 //! - **memory** ([`memory`]), on a Linux host: whether Linux takes files out of memory, whose next
 //!   read then waits for the disk and a VM with it. Linux does so where memory is short, and with
 //!   gigabytes free where a program asks for a huge page there is none of and `defrag` has that wake
 //!   the reclaim (`defer+madvise`, which some distributions set);
 //! - **processors** ([`processors`]), on a Linux host: whether other programs keep the host's
-//!   processors from the guest's, which stutters while they wait, and QEMU's nice value, which some
-//!   distributions raise by a rule of their own;
+//!   processors from the guest's, which stutters while they wait, QEMU's nice value, which some
+//!   distributions raise by a rule of their own, and what sets the processors' frequency and how
+//!   far it favours power over speed, plugged in or on battery ([`power`]);
 //! - **the VM's disk** ([`disk`]), on a Linux host: which file system its image is on, as each writes
 //!   and flushes in its own way, and a network drive's waits are the network's.
 //!
@@ -299,10 +303,206 @@ pub(super) fn memory(root: &Path) -> String {
     )
 }
 
+/// What /proc/cpuinfo says of a processor that a report has: x86-64's lines, then arm64's.
+const PROCESSOR: [&str; 14] = [
+    "vendor_id",
+    "cpu family",
+    "model",
+    "model name",
+    "stepping",
+    "microcode",
+    "flags",
+    "vmx flags",
+    "Features",
+    "CPU implementer",
+    "CPU architecture",
+    "CPU variant",
+    "CPU part",
+    "CPU revision",
+];
+
+/// The host's processor, by the kernel under `root`: what it is ([`PROCESSOR`]) by its first core,
+/// how many threads it runs, which of them are of which kind where the kernel tells the kinds apart,
+/// and the host's memory.
+pub(super) fn processor(root: &Path) -> String {
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
+    let info = read("proc/cpuinfo");
+    let is = |line: &str, key: &str| line.split(':').next().is_some_and(|k| k.trim() == key);
+    let mut told: Vec<String> = (info.lines().take_while(|l| !l.trim().is_empty()))
+        .filter(|l| PROCESSOR.iter().any(|key| is(l, key)))
+        .map(|l| l.replace('\t', ""))
+        .collect();
+    let threads = info.lines().filter(|l| is(l, "processor")).count();
+    told.push(format!("threads: {threads}"));
+    for (kind, dir) in [
+        ("performance", "cpu_core"),
+        ("efficiency", "cpu_atom"),
+        ("low-power efficiency", "cpu_lowpower"),
+    ] {
+        let cpus = read(&format!("sys/devices/{dir}/cpus"));
+        if !cpus.trim().is_empty() {
+            told.push(format!("{kind} threads: {}", cpus.trim()));
+        }
+    }
+    let memory = read("proc/meminfo");
+    told.extend(memory.lines().find(|l| is(l, "MemTotal")).map(String::from));
+    told.join("\n")
+}
+
+/// How much of the running QEMU `pid`'s memory the kernel under `root` has moved to swap, and how
+/// often QEMU waited for a page to be read from a drive since the VM started: what tells a guest
+/// that freezes as its memory comes back from the drive from one that freezes for another reason.
+/// The cgroup's part is of QEMU's own systemd scope, or says that it has none.
+///
+/// The guest's RAM is a shared memfd. Measured on Linux 7.3.1 with 256 MiB of one paged out:
+/// `Swap` of smaps_rollup and the scope's memory.swap.current are 256 MiB, and `VmSwap` of status
+/// and `SwapPss` are 0. Reading smaps_rollup takes 31 ms with 4 GiB resident in 4 KiB pages.
+pub(super) fn swapped(root: &Path, pid: i32) -> String {
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+    let mapped = read(&format!("proc/{pid}/smaps_rollup")).unwrap_or_default();
+    let swap = (mapped.lines())
+        .find_map(|line| line.strip_prefix("Swap:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
+    let swap = swap.map_or("not said".to_owned(), |kib| format!("{} MiB", kib / 1024));
+    // As in `processors`: field 12 of stat, the major faults, is the tenth after the name.
+    let stat = read(&format!("proc/{pid}/stat")).unwrap_or_default();
+    let faults = (stat.rsplit_once(')')).and_then(|(_, rest)| rest.split_whitespace().nth(9));
+    let mut told = format!(
+        "QEMU: {swap} in swap, {} major faults",
+        faults.unwrap_or("unknown")
+    );
+    let cgroup = read(&format!("proc/{pid}/cgroup")).unwrap_or_default();
+    let scope = (cgroup.lines())
+        .find_map(|line| line.strip_prefix("0::/"))
+        .filter(|path| path.ends_with(".scope") && path.contains("/reims-ctl-"));
+    let Some(scope) = scope else {
+        return told + "\nno systemd scope of its own";
+    };
+    // Bytes, or the word max, as the kernel gives them.
+    let of_scope = |file: &str| read(&format!("sys/fs/cgroup/{scope}/{file}"));
+    for file in [
+        "memory.current",
+        "memory.swap.current",
+        "memory.swap.peak",
+        "memory.swap.max",
+        "memory.events",
+        "memory.pressure",
+    ] {
+        let said = of_scope(file).unwrap_or("not counted".to_owned());
+        let said: Vec<&str> = said.lines().collect();
+        told += &format!("\n{file}: {}", said.join(", "));
+    }
+    // Pages read from swap and written to it, and the faults that waited for a drive.
+    let stat = of_scope("memory.stat").unwrap_or_default();
+    for counter in ["pswpin", "pswpout", "pgmajfault"] {
+        let said = (stat.lines())
+            .filter_map(|line| line.split_once(' '))
+            .find_map(|(name, n)| (name == counter).then_some(n));
+        told += &format!("\n{counter}: {}", said.unwrap_or("not counted"));
+    }
+    told
+}
+
+/// What sets the frequency of the host's processors, by the kernel under `root`: their driver,
+/// their governor and, where the driver takes one, their preference between power and speed, each
+/// value once, with how many processors have it where they differ; and whether the host runs on its
+/// battery ([`supplied`]). No supply is named.
+fn power(root: &Path) -> String {
+    let under = |dir: &str| {
+        let entries = std::fs::read_dir(root.join(dir));
+        (entries.into_iter().flatten().flatten()).map(|entry| entry.path())
+    };
+    let read = |file: &Path| std::fs::read_to_string(file).ok();
+    let numbered = |path: &Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        (name.and_then(|name| name.strip_prefix("cpu")))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let cpus: Vec<_> = under("sys/devices/system/cpu")
+        .filter(|path| numbered(path))
+        .collect();
+    let set = |file: &str| {
+        let mut values = std::collections::BTreeMap::<String, usize>::new();
+        for cpu in &cpus {
+            if let Some(value) = read(&cpu.join("cpufreq").join(file)) {
+                *values.entry(value.trim().to_owned()).or_default() += 1;
+            }
+        }
+        match values.len() {
+            0 => None,
+            1 => values.into_keys().next(),
+            _ => {
+                let each = values.iter().map(|(value, n)| format!("{value} on {n}"));
+                Some(each.collect::<Vec<_>>().join(", "))
+            }
+        }
+    };
+    let mut told = format!(
+        "frequency: driver {}, governor {}",
+        set("scaling_driver").unwrap_or("not said".to_owned()),
+        set("scaling_governor").unwrap_or("not said".to_owned())
+    );
+    if let Some(preference) = set("energy_performance_preference") {
+        told += &format!(", preference {preference}");
+    }
+    told + "\npower: " + supplied(root)
+}
+
+/// Whether the host runs on its battery, by the kernel under `root`, in words. Its battery says so
+/// where it has one: a laptop that takes its power over USB-C can have a supply of type `Mains`
+/// that is not in use. Where no battery says, a supply that is online does. A battery or a supply
+/// of scope `Device` is a mouse's or another device's, and not the host's.
+fn supplied(root: &Path) -> &'static str {
+    let supplies = std::fs::read_dir(root.join("sys/class/power_supply"));
+    let (mut discharging, mut powered, mut online) = (false, false, false);
+    for supply in supplies.into_iter().flatten().flatten() {
+        let read = |file: &str| {
+            let said = std::fs::read_to_string(supply.path().join(file)).unwrap_or_default();
+            said.trim().to_owned()
+        };
+        if read("scope") == "Device" {
+            continue;
+        }
+        match read("type").as_str() {
+            "Battery" => match read("status").as_str() {
+                "Discharging" => discharging = true,
+                "Charging" | "Full" | "Not charging" => powered = true,
+                _ => {}
+            },
+            kind if kind == "Mains" || kind.starts_with("USB") => {
+                online |= !matches!(read("online").as_str(), "" | "0");
+            }
+            _ => {}
+        }
+    }
+    if discharging {
+        "on battery"
+    } else if powered || online {
+        "plugged in"
+    } else {
+        "not said"
+    }
+}
+
+/// Whether a thread of QEMU's named `name` runs a processor of the guest's: `CPU <n>/` and what
+/// runs it, `KVM`, `TCG` or `RS` (Rootstock).
+fn runs_a_processor(name: &str) -> bool {
+    let number = name.strip_prefix("CPU ").and_then(|s| s.split_once('/'));
+    number.is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The name of the one thread TCG runs all of the guest's processors in, where it does not give
+/// each its own.
+const ALL_PROCESSORS: &str = "ALL CPUs/TCG";
+
+/// How the names of Rootstock's own threads begin, which run none of the guest's processors.
+const ROOTSTOCK_S_OWN: &str = "rootstock-";
+
 /// How far the host's processors are in demand, by the kernel under `root` (the share of the last
-/// 10, 60 and 300 s in which a program waited for one, and the load), and of the running QEMU `pid`
-/// its nice value and how long the guest's processors ran and waited for one of the host's since
-/// the VM started.
+/// 10, 60 and 300 s in which a program waited for one, and the load), what sets their frequency
+/// ([`power`]), and of the running QEMU `pid` its nice value and how long the guest's processors
+/// ran and waited for one of the host's since the VM started, with how long Rootstock's own
+/// threads ran, which translate the guest's code and keep it, where it runs the guest.
 pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
     let pressure = read("proc/pressure/cpu");
@@ -312,7 +512,11 @@ pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
         .unwrap_or("not counted");
     let load = read("proc/loadavg");
     let load: Vec<&str> = load.split_whitespace().take(3).collect();
-    let mut told = format!("pressure: {pressure}\nload: {}", load.join(" "));
+    let mut told = format!(
+        "pressure: {pressure}\nload: {}\n{}",
+        load.join(" "),
+        power(root)
+    );
     let Some(pid) = pid else {
         return told;
     };
@@ -321,24 +525,44 @@ pub(super) fn processors(root: &Path, pid: Option<i32>) -> String {
     let stat = read(&format!("proc/{pid}/stat"));
     let nice = (stat.rsplit_once(')')).and_then(|(_, rest)| rest.split_whitespace().nth(16));
     let tasks = std::fs::read_dir(root.join(format!("proc/{pid}/task")));
-    let guests: Vec<[u64; 2]> = (tasks.into_iter().flatten().flatten())
-        .map(|task| format!("proc/{pid}/task/{}", task.file_name().display()))
-        .filter(|task| read(&format!("{task}/comm")).trim_end().ends_with("/KVM"))
-        .filter_map(|task| {
-            let times = read(&format!("{task}/schedstat"));
-            let mut times = times.split_whitespace().map(|ns| ns.parse::<u64>().ok());
-            Some([times.next()??, times.next()??])
-        })
-        .collect();
+    let mut in_one = false;
+    let mut guests: Vec<[u64; 2]> = Vec::new();
+    let mut own: Option<u64> = None;
+    for task in tasks.into_iter().flatten().flatten() {
+        let task = format!("proc/{pid}/task/{}", task.file_name().display());
+        let name = read(&format!("{task}/comm"));
+        let all = name.trim_end() == ALL_PROCESSORS;
+        let is_own = name.starts_with(ROOTSTOCK_S_OWN);
+        if !all && !is_own && !runs_a_processor(&name) {
+            continue;
+        }
+        let times = read(&format!("{task}/schedstat"));
+        let mut times = times.split_whitespace().map(|ns| ns.parse::<u64>().ok());
+        if let (Some(Some(ran)), Some(Some(waited))) = (times.next(), times.next()) {
+            if is_own {
+                own = Some(own.unwrap_or(0) + ran);
+                continue;
+            }
+            in_one |= all;
+            guests.push([ran, waited]);
+        }
+    }
     let seconds = |i: usize| guests.iter().map(|times| times[i]).sum::<u64>() / 1_000_000_000;
     told += &format!("\nQEMU: nice {}", nice.unwrap_or("not said"));
     if !guests.is_empty() {
+        let whose = if in_one {
+            "the one thread of all the guest's processors".to_owned()
+        } else {
+            format!("the guest's {} processors", guests.len())
+        };
         told += &format!(
-            "; the guest's {} processors ran {} s and waited {} s for one of the host's",
-            guests.len(),
+            "; {whose} ran {} s and waited {} s for one of the host's",
             seconds(0),
             seconds(1)
         );
+    }
+    if let Some(ran) = own {
+        told += &format!("; Rootstock's own threads ran {} s", ran / 1_000_000_000);
     }
     told
 }
@@ -363,6 +587,35 @@ pub(super) fn disk(file_system: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The processor is told to its microcode and flags, once, with how many threads it runs and
+    /// which are of which kind.
+    #[test]
+    fn a_processor_is_told_once_with_its_kinds_of_cores() {
+        let env = crate::testenv::Env::new("report-processor");
+        let put = |file: &str, text: &str| {
+            let at = env.root.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        };
+        let core = |n: u32| {
+            format!(
+                "processor\t: {n}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 186\n\
+                 model name\t: A CPU\nstepping\t: 2\nmicrocode\t: 0x6134\ncpu MHz\t\t: 3280.1\n\
+                 flags\t\t: fpu waitpkg\nvmx flags\t: ept\n\n"
+            )
+        };
+        put("proc/cpuinfo", &(core(0) + &core(1) + &core(2)));
+        put("proc/meminfo", "MemTotal:       31810 kB\nMemFree:  1 kB\n");
+        let cpu = "vendor_id: GenuineIntel\ncpu family: 6\nmodel: 186\nmodel name: A CPU\n\
+                   stepping: 2\nmicrocode: 0x6134\nflags: fpu waitpkg\nvmx flags: ept\nthreads: 3\n";
+        let memory = "MemTotal:       31810 kB";
+        assert_eq!(processor(&env.root), format!("{cpu}{memory}"));
+        put("sys/devices/cpu_core/cpus", "0-1\n");
+        put("sys/devices/cpu_atom/cpus", "2\n");
+        let kinds = "performance threads: 0-1\nefficiency threads: 2\n";
+        assert_eq!(processor(&env.root), format!("{cpu}{kinds}{memory}"));
+    }
 
     #[test]
     fn a_name_server_is_told_by_its_kind_and_never_its_address() {
@@ -465,14 +718,20 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, text).unwrap();
         };
-        assert_eq!(processors(&env.root, None), "pressure: not counted\nload: ");
+        let unsaid = "frequency: driver not said, governor not said\npower: not said";
+        assert_eq!(
+            processors(&env.root, None),
+            format!("pressure: not counted\nload: \n{unsaid}")
+        );
         write(
             "proc/pressure/cpu",
             "some avg10=39.35 avg60=25.00 avg300=15.67 total=148125251090\n\
              full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         );
         write("proc/loadavg", "39.64 31.89 35.71 26/1707 2044391\n");
-        let host = "pressure: avg10=39.35 avg60=25.00 avg300=15.67\nload: 39.64 31.89 35.71";
+        let host = format!(
+            "pressure: avg10=39.35 avg60=25.00 avg300=15.67\nload: 39.64 31.89 35.71\n{unsaid}"
+        );
         assert_eq!(processors(&env.root, None), host);
         write(
             "proc/7/stat",
@@ -494,6 +753,204 @@ mod tests {
             format!(
                 "{host}\nQEMU: nice 9; the guest's 2 processors ran 1520 s and waited 71 s for one \
                  of the host's"
+            )
+        );
+        // An emulated guest's have the same names but for what runs them.
+        let ran = "; the guest's 2 processors ran 1520 s and waited 71 s for one of the host's";
+        for by in ["TCG", "RS"] {
+            for (task, n) in [(8, 0), (9, 1)] {
+                write(
+                    &format!("proc/7/task/{task}/comm"),
+                    &format!("CPU {n}/{by}\n"),
+                );
+            }
+            let told = processors(&env.root, Some(7));
+            assert!(told.ends_with(ran), "{told}");
+        }
+        // Rootstock's own threads are none of the guest's processors, and are told together.
+        for (task, name) in [
+            (10, "rootstock-store"),
+            (11, "rootstock-ahead"),
+            (12, "log-later"),
+        ] {
+            write(&format!("proc/7/task/{task}/comm"), &format!("{name}\n"));
+            write(
+                &format!("proc/7/task/{task}/schedstat"),
+                "2600000000 900000000 5\n",
+            );
+        }
+        let told = processors(&env.root, Some(7));
+        let own = "; Rootstock's own threads ran 5 s";
+        assert!(told.ends_with(&format!("{ran}{own}")), "{told}");
+        for task in [10, 11] {
+            write(&format!("proc/7/task/{task}/comm"), "IO iothread\n");
+        }
+        // One thread of TCG's runs them all, where it doesn't give each its own.
+        write("proc/7/task/8/comm", "ALL CPUs/TCG\n");
+        write("proc/7/task/9/comm", "CPU throttle\n");
+        let told = processors(&env.root, Some(7));
+        let ran = "; the one thread of all the guest's processors ran 1500 s and waited 60 s for \
+                   one of the host's";
+        assert!(told.ends_with(ran), "{told}");
+    }
+
+    /// What sets the host's processors' frequency is told once each, with how many have it where
+    /// they differ.
+    #[test]
+    fn what_sets_the_processors_frequency_is_told_once() {
+        let env = crate::testenv::Env::new("facts-power");
+        let write = |file: &str, text: &str| {
+            let file = env.root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("{text}\n")).unwrap();
+        };
+        let set = |cpu: u32, file: &str, value: &str| {
+            write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cpufreq/{file}"),
+                value,
+            );
+        };
+        for cpu in 0..12 {
+            set(cpu, "scaling_driver", "acpi-cpufreq");
+            set(cpu, "scaling_governor", "schedutil");
+        }
+        // Not processors.
+        write("sys/devices/system/cpu/cpufreq/scaling_driver", "no");
+        write(
+            "sys/devices/system/cpu/cpuidle/cpufreq/scaling_driver",
+            "no",
+        );
+        let same = "frequency: driver acpi-cpufreq, governor schedutil\npower: not said";
+        assert_eq!(power(&env.root), same);
+
+        for cpu in 0..12 {
+            let governor = if cpu < 4 { "performance" } else { "powersave" };
+            set(cpu, "scaling_governor", governor);
+            set(cpu, "energy_performance_preference", "balance_power");
+        }
+        let differ = "frequency: driver acpi-cpufreq, governor performance on 4, powersave on 8, \
+                      preference balance_power\npower: not said";
+        assert_eq!(power(&env.root), differ);
+    }
+
+    /// The host's battery says whether the host runs on it, before a supply that is online or not:
+    /// a laptop charged over USB-C has power, though its supply of type `Mains` is not in use. A
+    /// mouse's battery says nothing of the host, and without a battery's word an online supply does.
+    #[test]
+    fn a_laptop_charged_over_usb_c_is_plugged_in_and_a_mouse_s_battery_is_not_its_own() {
+        let env = crate::testenv::Env::new("facts-supplies");
+        let told = |supplies: &[(&str, &[(&str, &str)])]| {
+            let all = env.root.join("sys/class/power_supply");
+            let _ = std::fs::remove_dir_all(&all);
+            for (name, files) in supplies {
+                std::fs::create_dir_all(all.join(name)).unwrap();
+                for (file, text) in *files {
+                    std::fs::write(all.join(name).join(file), format!("{text}\n")).unwrap();
+                }
+            }
+            supplied(&env.root)
+        };
+        let battery = |status| [("type", "Battery"), ("scope", "System"), ("status", status)];
+        let plain = |status| [("type", "Battery"), ("status", status)];
+        let mouse = [
+            ("type", "Battery"),
+            ("scope", "Device"),
+            ("status", "Discharging"),
+            ("online", "1"),
+        ];
+        let (unused, used) = (
+            [("type", "Mains"), ("online", "0")],
+            [("type", "Mains"), ("online", "1")],
+        );
+        let usb_c = [("type", "USB"), ("scope", "System"), ("online", "1")];
+        for (status, want) in [
+            ("Charging", "plugged in"),
+            ("Full", "plugged in"),
+            ("Not charging", "plugged in"),
+            ("Discharging", "on battery"),
+        ] {
+            assert_eq!(told(&[("AC", &unused), ("BAT0", &battery(status))]), want);
+            assert_eq!(told(&[("AC", &used), ("BAT0", &plain(status))]), want);
+        }
+        let (idle, in_use) = (battery("Not charging"), plain("Discharging"));
+        assert_eq!(told(&[("BAT0", &idle), ("BAT1", &in_use)]), "on battery");
+        let port = ("ucsi-source-psy-1", &usb_c[..]);
+        assert_eq!(told(&[("AC", &unused), port]), "plugged in");
+        assert_eq!(told(&[port, ("BAT0", &plain("Unknown"))]), "plugged in");
+        assert_eq!(
+            told(&[("AC", &used), ("hidpp_battery_0", &mouse)]),
+            "plugged in"
+        );
+        for none in [
+            &[("hidpp_battery_0", &mouse[..])][..],
+            &[("AC", &unused[..])],
+            &[("BAT0", &plain("Unknown")[..])],
+            &[],
+        ] {
+            assert_eq!(told(none), "not said");
+        }
+    }
+
+    /// A guest that freezes as its memory is read back from the drive shows it in the report: what
+    /// QEMU has in swap, its major faults, and what its own scope counted. The guest's RAM is shared
+    /// memory, which status and `SwapPss` leave out. The scope's path, with the VM's name, stays out.
+    #[test]
+    fn what_a_vm_has_in_swap_is_told_with_its_waits_for_the_drive() {
+        let env = crate::testenv::Env::new("facts-swapped");
+        let write = |file: &str, text: &str| {
+            let file = env.root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        assert_eq!(
+            swapped(&env.root, 7),
+            "QEMU: not said in swap, unknown major faults\nno systemd scope of its own"
+        );
+        write(
+            "proc/7/status",
+            "Name:\tqemu\nVmRSS:\t 8192 kB\nVmSwap:\t 0 kB\n",
+        );
+        write(
+            "proc/7/smaps_rollup",
+            "5581-7ffd ---p 00000000 00:00 0    [rollup]\nRss:     8192 kB\n\
+             Swap:            3145728 kB\nSwapPss:               0 kB\n",
+        );
+        write(
+            "proc/7/stat",
+            "7 (qemu (a) b) S 1 7 7 0 -1 4194560 900 0 51234 0 5 6 0 0 29 9 40 0 100 200 300\n",
+        );
+        let qemu = "QEMU: 3072 MiB in swap, 51234 major faults";
+        // Started without a scope, QEMU is in its caller's, whose counts are not the VM's.
+        write("proc/7/cgroup", "0::/user.slice/session-3.scope\n");
+        assert_eq!(
+            swapped(&env.root, 7),
+            format!("{qemu}\nno systemd scope of its own")
+        );
+        let scope = "user.slice/app.slice/reims-ctl-kv-26.scope";
+        write("proc/7/cgroup", &format!("0::/{scope}\n"));
+        for (file, text) in [
+            ("memory.current", "9000000000\n"),
+            ("memory.swap.current", "3221225472\n"),
+            ("memory.swap.max", "max\n"),
+            ("memory.events", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"),
+            ("memory.stat", "anon 5\npswpin 700\npgmajfault 51240\n"),
+            (
+                "memory.pressure",
+                "some avg10=1.00 avg60=2.00 avg300=3.00 total=4\n\
+                 full avg10=0.00 avg60=1.00 avg300=2.00 total=3\n",
+            ),
+        ] {
+            write(&format!("sys/fs/cgroup/{scope}/{file}"), text);
+        }
+        assert_eq!(
+            swapped(&env.root, 7),
+            format!(
+                "{qemu}\nmemory.current: 9000000000\nmemory.swap.current: 3221225472\n\
+                 memory.swap.peak: not counted\nmemory.swap.max: max\n\
+                 memory.events: low 0, high 0, max 0, oom 0, oom_kill 0\n\
+                 memory.pressure: some avg10=1.00 avg60=2.00 avg300=3.00 total=4, \
+                 full avg10=0.00 avg60=1.00 avg300=2.00 total=3\n\
+                 pswpin: 700\npswpout: not counted\npgmajfault: 51240"
             )
         );
     }

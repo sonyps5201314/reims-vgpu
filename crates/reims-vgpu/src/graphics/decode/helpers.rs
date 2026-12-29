@@ -130,7 +130,7 @@ impl Helpers {
         loop {
             if let Some(hand) = state.hands.pop_front() {
                 drop(state);
-                hand.run();
+                hand.run(self);
                 state = self.state.lock();
                 continue;
             }
@@ -154,8 +154,14 @@ impl Helpers {
     /// tests).
     #[cfg(test)]
     pub(crate) fn hold_all(self: &Arc<Self>) -> HeldAll {
+        self.hold(HELPERS_MOST)
+    }
+
+    /// Holds `n` helpers busy, the others left to take hands (for the tests).
+    #[cfg(test)]
+    fn hold(self: &Arc<Self>, n: usize) -> HeldAll {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let hands: Vec<_> = (0..HELPERS_MOST)
+        let hands: Vec<_> = (0..n)
             .map(|_| {
                 let gate = Arc::clone(&gate);
                 self.hand(Box::new(move || {
@@ -191,6 +197,22 @@ struct SlotsState<T> {
     stop_at: usize,
     /// The helper's walk ended: no slot is filled from now on.
     ended: bool,
+}
+
+/// The lane's own walk of a buffer whose other chunks it handed over: as it drops, the helper
+/// starts no chunk more and its walk has ended, or never starts. The helper's walk is part of the
+/// entry of the lane's job ([`crate::entry::run_within`]), so it ends before that does, also where
+/// a commit the platform refuses unwinds through the lane's walk.
+pub(crate) struct WalkGuard<'a, T>(pub(crate) &'a Hand, pub(crate) &'a Slots<T>);
+
+impl<T> Drop for WalkGuard<'_, T> {
+    fn drop(&mut self) {
+        self.1.stop_at(0);
+        match self.0.take_back() {
+            Some(job) => drop(job),
+            None => self.0.wait(),
+        }
+    }
 }
 
 /// The end of a helper's walk of its chunks, which ends it as it drops ([`Slots::ending`]).
@@ -280,9 +302,26 @@ impl Drop for HeldAll {
     }
 }
 
+/// A helper's run of a hand, done as it drops, once the job and all it held is gone: a wait for
+/// the hand ends also where the job unwinds, whose helper then no longer counts as running.
+struct Running<'a> {
+    hand: &'a Hand,
+    helpers: &'a Helpers,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.helpers.state.lock().threads -= 1;
+        }
+        *self.hand.state.lock() = HandState::Done;
+        self.hand.done.notify_all();
+    }
+}
+
 impl Hand {
-    /// Runs the job, where it was not taken back.
-    fn run(&self) {
+    /// Runs the job on one of `helpers`' threads, where it was not taken back.
+    fn run(&self, helpers: &Helpers) {
         let job = {
             let mut state = self.state.lock();
             match std::mem::replace(&mut *state, HandState::Running) {
@@ -293,11 +332,13 @@ impl Hand {
                 }
             }
         };
+        let _running = Running {
+            hand: self,
+            helpers,
+        };
         #[cfg(test)]
         self.done.notify_all();
         job();
-        *self.state.lock() = HandState::Done;
-        self.done.notify_all();
     }
 
     /// The job, where no helper has started it: it is the caller's from now on, and no helper
@@ -340,6 +381,72 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// A helper whose job unwinds ends its hand, for a wait of it to go on, and leaves its place
+    /// to another.
+    #[test]
+    fn an_unwinding_helper_finishes_its_hand_and_releases_its_place() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold(HELPERS_MOST - 1);
+        let failed = helpers.hand(Box::new(|| {
+            std::panic::resume_unwind(Box::new("worker unwinds"));
+        }));
+        assert!(crate::graphics::tests::eventually(|| matches!(
+            *failed.state.lock(),
+            HandState::Done
+        )));
+        assert_eq!(helpers.threads(), HELPERS_MOST - 1);
+        let (signal, next) = std::sync::mpsc::channel();
+        let again = helpers.hand(Box::new(move || {
+            let _ = signal.send(());
+        }));
+        assert!(next.recv_timeout(Duration::from_secs(5)).is_ok());
+        again.wait();
+    }
+
+    /// A lane that unwinds out of its walk asks the helper to start no chunk more, and its unwind
+    /// waits for the one the helper is at.
+    #[test]
+    fn an_unwinding_lane_stops_and_joins_a_claimed_walk() {
+        let helpers = Helpers::new(None);
+        let slots = Slots::<()>::new(1);
+        let gate = Arc::clone(&slots);
+        let hand = helpers.hand(Box::new(move || {
+            if crate::graphics::tests::eventually(|| !gate.starts(0)) {
+                gate.fill(0, ());
+            }
+        }));
+        hand.wait_started();
+        let watch = Arc::clone(&hand);
+        let observed = Arc::clone(&slots);
+        let lane = std::thread::Builder::new()
+            .spawn(move || {
+                let _walking = WalkGuard(&hand, &slots);
+                std::panic::resume_unwind(Box::new("a part's commit unwinds"));
+            })
+            .unwrap();
+        assert!(lane.join().is_err());
+        assert!(matches!(*watch.state.lock(), HandState::Done));
+        assert!(observed.state.lock().items[0].is_some());
+    }
+
+    /// A lane that unwinds out of its walk before a helper started its chunks takes them back.
+    #[test]
+    fn an_unwinding_lane_cancels_an_unclaimed_walk() {
+        let helpers = Helpers::new(None);
+        let _held = helpers.hold_all();
+        let slots = Slots::<()>::new(1);
+        let hand = helpers.hand(Box::new(|| {}));
+        let watch = Arc::clone(&hand);
+        let lane = std::thread::Builder::new()
+            .spawn(move || {
+                let _walking = WalkGuard(&hand, &slots);
+                std::panic::resume_unwind(Box::new("before a helper starts"));
+            })
+            .unwrap();
+        assert!(lane.join().is_err());
+        assert!(matches!(*watch.state.lock(), HandState::Done));
+    }
 
     /// A hand runs on a helper, once, and its wait returns after it ran; one taken back before a
     /// helper took it never runs there.

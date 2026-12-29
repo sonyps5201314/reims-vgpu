@@ -110,10 +110,7 @@ fn needs_virtualization(host: Host) -> &'static str {
 /// What `host` runs, and how fast.
 fn runs(host: Host) -> Words {
     let of = Profile::supported_on(host);
-    let slow = |p: &Profile| {
-        let engine = crate::engine::known(*p, host);
-        crate::engine::emulated(*p, host, engine.as_deref())
-    };
+    let slow = |p: &Profile| crate::engine::known(*p, host).emulates(*p, host);
     let named = of.iter().map(|p| {
         let name = macos_of(*p).trim_end_matches(" macOS");
         match slow(p) {
@@ -349,8 +346,26 @@ fn virtualization(host: Host, c: &Line, ok: bool) -> Words {
     let unneeded = format!("No VM here needs it, but one with {of} does.");
     let off = |how: String| Words::new("Off", format!("{unneeded} {how}"));
     if c.what == PLATFORM {
+        // Where Rootstock could run them on it (`crate::cli::hypervisor_line`).
+        let rootstock = |how: &str| {
+            Words::new(
+                "Off",
+                format!(
+                    "Without it, a VM with {} runs on QEMU's own emulator, and with it on \
+                     Rootstock. {how}",
+                    macos_of(Profile::VmappleArm64)
+                ),
+            )
+        };
         return match ok {
             true if d == "on, with a hypervisor running" => Words::new("On", ""),
+            true if d.starts_with("off") && d.contains("Rootstock") => rootstock(
+                "Turn Windows Hypervisor Platform on in Windows Features, and restart Windows.",
+            ),
+            true if d.contains("Rootstock") => rootstock(
+                "If you have just turned Windows Hypervisor Platform on, restart Windows. \
+                 Otherwise turn virtualization (VT-x or AMD-V) on in the PC's firmware settings.",
+            ),
             true if d.starts_with("off") => off(
                 "Turn Windows Hypervisor Platform on in Windows Features for one, and restart \
                  Windows."

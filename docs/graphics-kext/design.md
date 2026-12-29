@@ -5613,9 +5613,10 @@ placement heap/buffer over them.
 
 **A block is written once its import is made.** A Windows host's import of
 memory by its pointer writes the first byte of each 4 KiB page back as it found
-it, so a write to that byte meanwhile is lost, the CPU's or the GPU's (measured
-on an Intel UHD 630, with Vulkan alone; that Windows' kernel does it, and so
-for every driver, is supposed). Such a host offers no
+it, so a write to that byte meanwhile is lost, a vCPU's, a host thread's or the
+GPU's (measured on an Intel UHD 630 with Vulkan, and the CPUs' with Direct3D 12
+too, there and on Windows' software renderer; that Windows' kernel does it, and
+so for every driver, is supposed). Such a host offers no
 `IMPORT_ADDRESSES_LATER`. There:
 - the bundle's creates over the region return once the host has carried them
   out (`RgfxSerializer::regionImported`, by `PAGES_BUFFER_ADDRESS`), so nothing
@@ -6011,6 +6012,12 @@ buffer's where the device makes no Managed buffer over a Shared one; or memory
 the kext or host makes no pages block of) the buffer lies
 over a range of a slab of its own options, as a device buffer of them does
 ("Shared and Managed buffers lie in slabs"). `contents` stays the app's pointer.
+The bundle maps the memory's pages a second time as it makes the buffer, and
+syncs through that mapping, so an app that unmaps or protects its memory, or maps
+other memory at its address, leaves the buffer the pages of its make, as Metal's
+kernel side holds them; the buffer's end unmaps it. Where the kernel makes no
+second mapping (`MAP_JIT` memory), the syncs read the app's address. The
+mapping's pages are entered at the first sync, not at the make.
 The range syncs with the memory as the IOSurface copies do
 (Decided 14): from the memory before the commit of each command buffer that uses
 the buffer, and back to it as one that may write it completes, before its
@@ -6020,9 +6027,14 @@ to the other, byte by byte, so CPU and GPU writes beside each other both stand
 its command buffer's completion, not as it runs. Memory mapped read-only is
 never written back and keeps no agreed copy: the whole of it is written into
 the range before each commit that uses it, with no compare, so the GPU's writes
-to the range are dropped at the next such commit, as Metal's are dropped. The
-bundle counts the commits that sync each kind, the bytes and the time, and logs
-the process's totals at the info level within a minute of a change.
+to the range are dropped at the next such commit, as Metal's are dropped. A
+read-only Managed buffer on a GPU with memory of its own syncs at no commit: the
+GPU reads the host's copy of it, which takes the range's bytes at the make and at
+a `didModifyRange:` alone, and the bundle writes the memory into the range before
+it sends that. A write the program tells nothing of never reaches the GPU, as on
+the AMD 5300M (dgpu-oracle.md Q3). The bundle counts the commits that sync each
+kind, the bytes and the time, and logs the process's totals at the info level
+within a minute of a change.
 
 **The memory a large no-copy buffer leaves.** The kext wires a no-copy buffer's
 pages for the buffer's life, and wired pages can be neither compressed nor
@@ -6267,10 +6279,10 @@ address the guest's pointers hold is the address of those bytes. A host offers
 it where its GPU shares the CPU's memory, its platform keeps a pin only inside
 a block it knows (metal2vulkan-runtime's), and the slabs' copies lie in such
 blocks: the Shared pool's, or with no pool the region's, where the platform
-imports each block of the region whole as one it knows (`decode/region_stretch.rs`,
-"Blocks": a Windows host's). Both kexts take it (it is carried, with no
-kext feature bit of its own), and the bundle reads it from the device's
-features.
+imports each block of the region whole as one it knows
+(`decode/region_stretch.rs`, "Blocks": a Windows host's). Both kexts take it
+(it is carried, with no kext feature bit of its own), and the bundle reads it
+from the device's features.
 - **The bundle.** A `MANAGED_BUFFER_CREATE` (a slab's Managed buffer over its
   Shared copy, and a Managed no-copy buffer over its Shared buffer over the
   pages) carries the CPU copy's address as its `gpu_address`, or 0 where the
@@ -6286,21 +6298,21 @@ features.
   address goes back with the copy, as before.
 - **The host.** The platform makes the buffer at that address, a range of the
   known Shared block its CPU copy lies in: a pool block's, a region block's
-  import, or a pages block's view's import. Where it does not make the buffer at the guest's address (a
-  copy in no block the platform knows, a pin that is not the copy's bytes),
-  the host keeps the buffer where the platform made it, as the same create
-  makes it from a guest that did not take the bit: Metal makes the buffer,
-  so the create is not refused, and the guest's pointers to it hold the
-  address it posted. Each is counted as `managed-at-copy-unkept`, the first
-  logged. A guest that did not take the bit is answered as before.
+  import, or a pages block's view's import. Where it does not make the buffer
+  at the guest's address (a copy in no block the platform knows, a pin that is
+  not the copy's bytes), the host keeps the buffer where the platform made it,
+  as the same create makes it from a guest that did not take the bit: Metal
+  makes the buffer, so the create is not refused, and the guest's pointers to
+  it hold the address it posted. Each is counted as `managed-at-copy-unkept`,
+  the first logged. A guest that did not take the bit is answered as before.
 - **Where it is not offered.** On a GPU of its own memory a Managed buffer
   is two copies, and its address its GPU copy's, in a Private block, as
   before. With no pool, where the platform imports the region a stretch at a
-  time (a Linux host's), a slab's heap over the region has an import of its own,
-  which the platform does not know.
+  time (a Linux host's), a slab's heap over the region has an import of its
+  own, which the platform does not know.
 - **What the guest sees.** A Managed buffer's `gpuAddress` equals its CPU
-  copy's: the pool or region block's address plus the copy's offset, or the pages
-  block's view's import's address plus the pointer's offset in its page,
+  copy's: the pool or region block's address plus the copy's offset, or the
+  pages block's view's import's address plus the pointer's offset in its page,
   where it lay in a Private block before, at an address the platform did not
   keep. An argument buffer or a `set*Bytes` word holding it reaches the
   buffer's bytes.

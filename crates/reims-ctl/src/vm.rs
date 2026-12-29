@@ -840,6 +840,11 @@ impl<'de> Deserialize<'de> for AudioStream {
 #[serde(default)]
 pub struct Network {
     pub enabled: bool,
+    /// Whether the card is on the host's own network ([`crate::bridge`]) and not on user
+    /// networking, behind the host; saved only when it is. The SSH port and the forwards are kept
+    /// then and not made: the guest is reached at its own address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bridged: bool,
     pub mac: String,
     /// A host port on 127.0.0.1 forwarded to the guest's SSH port ([`ssh_port`]).
     #[serde(
@@ -869,10 +874,32 @@ fn saved_ssh_port<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<u16>::deserialize(d)?.and_then(ssh_port))
 }
 
+/// What `--network` takes and the forms give: no network, the host's own connection by user
+/// networking, or a place on the host's network ([`crate::bridge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkSetting {
+    Off,
+    Shared,
+    Bridged,
+}
+
+impl NetworkSetting {
+    /// As `--network` spells it.
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "false" => Ok(NetworkSetting::Off),
+            "true" => Ok(NetworkSetting::Shared),
+            "bridged" => Ok(NetworkSetting::Bridged),
+            _ => Err("it is true, false or bridged".into()),
+        }
+    }
+}
+
 impl Default for Network {
     fn default() -> Network {
         Network {
             enabled: true,
+            bridged: false,
             mac: random_mac(),
             ssh_port: None,
             forwards: Vec::new(),
@@ -881,6 +908,16 @@ impl Default for Network {
 }
 
 impl Network {
+    pub fn set(&mut self, to: NetworkSetting) {
+        self.enabled = to != NetworkSetting::Off;
+        self.bridged = to == NetworkSetting::Bridged;
+    }
+
+    /// Whether the VM has a card and it is on the host's own network.
+    pub fn is_bridged(&self) -> bool {
+        self.enabled && self.bridged
+    }
+
     /// Refuses forwards QEMU could not take: a port of 0, which forwards a port nobody
     /// is told, as with [`ssh_port`]; and one host port (under one protocol) forwarded
     /// twice, the SSH port's included, which the second `hostfwd` could not bind. The
@@ -1087,8 +1124,7 @@ impl Forward {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Logs {
-    /// The library's log at `level`, the guest's serial console and QEMU's timestamps, into
-    /// `logs/`. Off, QEMU's log still keeps QEMU's own errors, and the library's warnings,
+    /// The library's log at `level` and the guest's serial console, into `logs/`. Off, QEMU's log still keeps QEMU's own errors, and the library's warnings,
     /// device resets and pick of a GPU, which reims-ctl's warnings and `show` read.
     pub enabled: bool,
     /// `REIMS_VGPU_LOG`'s filter: a level, and `target=level` pairs.
@@ -1223,6 +1259,10 @@ pub struct Vmapple {
     /// [`QEMU_SERIAL`], which such a VM keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// Whether the VM boots with System Integrity Protection off, which its configuration bundle
+    /// tells Ambrosia ([`crate::prebuilt::ambrosia_bundle`]): what `update-opencore --sip` sets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sip_off: bool,
 }
 
 /// The serial number an arm64 VM has where none is given: `vmapple-cfg`'s default
@@ -1480,6 +1520,33 @@ impl VmConfig {
         Ok(())
     }
 
+    /// Refuses more vCPUs than an arm64 VM starts with ([`Profile::cpus_max`]), where they are
+    /// chosen. [`VmConfig::check`] takes them, so that a VM that has more already keeps its other
+    /// settings changeable; its start says so ([`VmConfig::check_cpus_started`]).
+    pub fn check_cpus(&self) -> Result<()> {
+        let most = self.profile.cpus_max();
+        if self.profile == Profile::VmappleArm64 && self.cpus > most {
+            bail!("an arm64 VM takes at most {most} CPUs, not {}", self.cpus);
+        }
+        Ok(())
+    }
+
+    /// Refuses a start of an arm64 VM that would get more vCPUs than one starts with, on a host
+    /// that gives this process `present` logical CPUs.
+    pub fn check_cpus_started(&self, present: u32) -> Result<()> {
+        let (most, name) = (self.profile.cpus_max(), &self.name);
+        if self.profile == Profile::VmappleArm64
+            && crate::create::vm_cpus(self.cpus, present) > most
+        {
+            bail!(
+                "{name} has {} CPUs, and an arm64 VM starts with at most {most}: reims-ctl set \
+                 {name} --cpus {most} gives it that many",
+                self.cpus
+            );
+        }
+        Ok(())
+    }
+
     /// [`VmConfig::check`] but for the machine's own settings, which a create has only once the VM
     /// is made.
     pub fn check_settings(&self) -> Result<()> {
@@ -1512,6 +1579,14 @@ impl VmConfig {
         }
         check_mac(&self.network.mac)?;
         self.network.check().with_context(|| self.name.clone())?;
+        if self.network.is_bridged() && self.wireless {
+            bail!(
+                "{}: a VM with Bridge can't have wireless too: its Wi-Fi card would put a second \
+                 address of the VM's on your network, which we haven't tried. Take --network true \
+                 with wireless, or --network bridged with --wireless false",
+                self.name
+            );
+        }
         self.check_usb()?;
         self.check_host_disks()
     }
@@ -3221,6 +3296,7 @@ pub(crate) mod tests {
             audio: Audio::default(),
             network: Network {
                 enabled: true,
+                bridged: false,
                 mac: "52:54:00:01:02:03".into(),
                 ssh_port: Some(2222),
                 forwards: Vec::new(),
@@ -3357,6 +3433,7 @@ pub(crate) mod tests {
             aux: "aux.img".into(),
             ecid: 0x9e35_f01e_dc0c_5536,
             serial: None,
+            sip_off: false,
         });
         a.usb = many(5);
         assert_eq!(
@@ -4090,13 +4167,17 @@ pub(crate) mod tests {
                 let since = Instant::now();
                 let mut longest = Duration::ZERO;
                 let mut reg = Registry::load().unwrap();
-                // Written with no wait for the drive, as `save` waits.
+                // Replaced whole, as `save` does it, but with no wait for the drive. A list read twice
+                // between a cut and its write would be empty both times, as if none changed it.
                 while since.elapsed() < lets_go {
                     std::thread::sleep(Duration::from_millis(100));
                     let name = format!("theirs{}", reg.vms.len());
                     reg.add(&name, Path::new("/vms/theirs")).unwrap();
                     let list = toml::to_string(&reg).unwrap();
-                    std::fs::write(paths::registry_file(), list).unwrap();
+                    let file = paths::registry_file();
+                    let beside = file.with_extension("theirs");
+                    std::fs::write(&beside, list).unwrap();
+                    crate::os::rename_held(&beside, &file, CHANGE_WAIT).unwrap();
                     longest = longest.max(last.elapsed());
                     last = Instant::now();
                 }
@@ -4553,6 +4634,59 @@ pub(crate) mod tests {
         assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
     }
 
+    /// An arm64 VM is given at most the vCPUs one starts with, and one that has more, as those made
+    /// before had, still loads and saves, and its start names the command that lowers them; not
+    /// where the host has no more to give. An x86-64 VM can have as many as before.
+    #[test]
+    fn an_arm64_vm_takes_and_starts_with_at_most_16_cpus() {
+        let most = crate::host::ARM64_CPUS_MAX;
+        let mut c = x86_64_config();
+        c.cpus = 256;
+        assert!(c.check_cpus().is_ok() && c.check_cpus_started(256).is_ok());
+        c.profile = Profile::VmappleArm64;
+        c.cpus = most;
+        assert!(c.check_cpus().is_ok() && c.check_cpus_started(256).is_ok());
+        c.cpus = most + 1;
+        let e = c.check_cpus().unwrap_err().to_string();
+        assert_eq!(e, "an arm64 VM takes at most 16 CPUs, not 17");
+        c.check_settings().unwrap();
+        let e = c.check_cpus_started(most + 1).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            format!(
+                "{0} has 17 CPUs, and an arm64 VM starts with at most 16: reims-ctl set {0} --cpus \
+                 16 gives it that many",
+                c.name
+            )
+        );
+        c.check_cpus_started(most).unwrap();
+    }
+
+    /// A bridged VM is saved so, and settings without that, as every VM made before it, are not. It
+    /// can't have wireless too, but one with its network off may keep both.
+    #[test]
+    fn bridged_is_saved_only_when_on_and_not_with_wireless() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("bridged"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        c.network.set(NetworkSetting::Bridged);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("\nbridged = true\n"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        c.check_settings().unwrap();
+        c.wireless = true;
+        let e = format!("{:#}", c.check_settings().unwrap_err());
+        assert!(
+            e.contains("a VM with Bridge can't have wireless too"),
+            "{e}"
+        );
+        c.network.enabled = false;
+        c.check_settings().unwrap();
+        c.network.set(NetworkSetting::Shared);
+        assert!(!c.network.is_bridged());
+    }
+
     #[test]
     fn incompatibilities_are_an_x86_64_vms_silence() {
         let mut c = x86_64_config();
@@ -4597,6 +4731,7 @@ pub(crate) mod tests {
             aux: "aux.img".into(),
             ecid: 13_981_697_631_839_962_497,
             serial: None,
+            sip_off: false,
         };
         let text = toml::to_string(&a).unwrap();
         assert_eq!(text, "aux = \"aux.img\"\necid = \"0xc208f7eafebdc581\"\n");
@@ -4633,6 +4768,7 @@ pub(crate) mod tests {
             aux: "aux.img".into(),
             ecid: 0xc208_f7ea_febd_c581,
             serial: None,
+            sip_off: false,
         });
         let vm = Vm {
             dir: dir.clone(),

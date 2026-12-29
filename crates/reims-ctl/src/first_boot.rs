@@ -29,9 +29,14 @@
 //! kernel says the eraser crashed, it powers QEMU off and starts the first boot again, one of the
 //! tries a boot whose EACS failed is given too, counted and said as those are.
 //!
+//! What the guest's kernel wrote to its console at a first boot is in the VM's serial log too
+//! (crate::qemu), whatever its logs are set to. Where macOS stopped with an error there, a kernel
+//! panic, which resets the VM, the log is what says so ([`panic`]), to the user and in a report; it
+//! goes once such a boot ends well ([`finish`]).
+//!
 //! [`finish_eacs`]: reims_restore::pipeline::finish_eacs
 
-use crate::host::Host;
+use crate::host::{Host, Profile};
 use crate::paths;
 use crate::qmp;
 use crate::runtime::{self, StartExtras, Started};
@@ -80,10 +85,10 @@ pub const FINISHED: &str =
 
 /// Whether the wait on `vm`'s first boot on `host` also reads the guest's console, for the crash of
 /// the module's comment: where the host's own CPU doesn't run the VM, as an arm64 one on an x86-64
-/// host ([`crate::host::Profile::accel`]), whether QEMU emulates it there or has an accelerator
+/// host ([`crate::engine::foreign`]), whether QEMU emulates it there or has an accelerator
 /// of its own for it ([`crate::engine`]).
 pub fn reads_console(vm: &Vm, host: Host) -> bool {
-    vm.config.profile.accel(host) == "tcg"
+    crate::engine::foreign(vm.config.profile, host)
 }
 
 /// What a start says once the VM is finished, as macOS is about to ask whether it may update
@@ -92,6 +97,27 @@ pub fn reads_console(vm: &Vm, host: Host) -> bool {
 pub const NO_UPDATES: &str = "turn off automatic updates in this macOS (System Settings, General, \
                               Software Update): macOS can't update itself inside an Apple silicon \
                               VM. For a newer macOS, shut the VM down and run reims-ctl upgrade";
+
+/// What macOS's kernel said as it stopped with an error, its panic, at the first boot of `vm` that
+/// ended last: the first such line of the serial log, which holds that boot's console alone, without
+/// the kernel's addresses before it and cut to [`PANIC_LEN`]. None where the log tells of none.
+pub fn panic(vm: &Vm) -> Option<String> {
+    let console = crate::logs::read_tail(&vm.serial_log(), CONSOLE_SIZE as u64).ok()?;
+    let console = String::from_utf8_lossy(&console);
+    let said = console
+        .lines()
+        .find_map(|l| l.split_once("panic(cpu ")?.1.split_once("): "))?
+        .1;
+    let said: String = said.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = said.chars().take(PANIC_LEN).collect();
+    Some(match cut.len() < said.len() {
+        true => format!("{}...", cut.trim_end()),
+        false => cut.trim_end().into(),
+    })
+}
+
+/// The most characters of a panic that [`panic`] gives.
+const PANIC_LEN: usize = 160;
 
 /// What hears the finish's outcome before QEMU starts, with the start's `progress`: its error
 /// ends the start there.
@@ -110,6 +136,9 @@ pub fn finish(vm: &Vm, go: &mut Go, progress: &mut dyn FnMut(&str)) -> Result<()
     };
     match &done {
         Finish::Ready => {
+            // The console of a boot that went well is no one's to read, and a report takes every
+            // log.
+            let _ = std::fs::remove_file(vm.serial_log());
             progress(FINISHED);
             progress(NO_UPDATES);
         }
@@ -134,9 +163,10 @@ fn unfinished(vm: &Vm, e: anyhow::Error) -> anyhow::Error {
 /// the first boot still to run) before [`wait`] stops starting the VM again.
 pub const EARLY_MAX: u32 = 3;
 
-/// The chardev of an emulated first boot's serial port ([`reads_console`]): a buffer of
-/// [`CONSOLE_SIZE`] bytes in QEMU's memory, which keeps the newest, and which QMP's
-/// `ringbuf-read` reads from where the last read ended ([`text`]).
+/// The chardev of an arm64 VM's serial port at an emulated first boot ([`reads_console`]), and at a
+/// later start with the VM's logs off ([`console_since`]): a buffer of [`CONSOLE_SIZE`] bytes in
+/// QEMU's memory, which keeps the newest, and which QMP's `ringbuf-read` reads from where the last
+/// read ended ([`text`]).
 pub const CONSOLE: &str = "console";
 
 /// [`CONSOLE`]'s bytes, a power of two, as QEMU asks: more than the kernel writes between two
@@ -234,20 +264,32 @@ pub fn wait_on(
                     return Ok(());
                 }
                 early += 1;
+                let panic = panic(vm);
                 if early >= EARLY_MAX {
+                    let stopped = match &panic {
+                        Some(said) => format!("macOS stopped with an error, \"{said}\", and"),
+                        None => "macOS".into(),
+                    };
                     bail!(
-                        "{name} reset {EARLY_MAX} times in a row before macOS began making its \
-                         Data volume, so it was not started again: its log, {}, has what QEMU \
-                         saw of the last boot. reims-ctl start {name} tries again; a VM restored \
-                         again (reims-ctl delete {name}, then reims-ctl create {name} --ipsw) \
-                         starts over",
-                        paths::tilde(&vm.qemu_log())
+                        "{stopped} reset {name} {EARLY_MAX} times in a row before it began making \
+                         its Data volume, so {name} was not started again. {} has what macOS said \
+                         last, and reims-ctl report {name} zips what a bug report needs. \
+                         reims-ctl start {name} tries again; a VM restored again (reims-ctl delete \
+                         {name}, then reims-ctl create {name} --ipsw) starts over",
+                        paths::tilde(&vm.serial_log())
                     );
                 }
-                progress(&format!(
-                    "it reset before macOS began making its Data volume ({early} of {EARLY_MAX} \
-                     such resets in a row): starting its first boot again"
-                ));
+                progress(&match panic {
+                    Some(said) => format!(
+                        "macOS stopped with an error, \"{said}\", before it began making its Data \
+                         volume ({early} of {EARLY_MAX} such stops in a row): starting its first \
+                         boot again"
+                    ),
+                    None => format!(
+                        "it reset before macOS began making its Data volume ({early} of \
+                         {EARLY_MAX} such resets in a row): starting its first boot again"
+                    ),
+                });
                 Ok(())
             },
             progress,
@@ -264,8 +306,8 @@ pub fn wait_on(
 fn waiting(name: &str) -> String {
     format!(
         "its first boot runs: macOS makes its Data volume and then resets the VM on its own, \
-         after which this command finishes the VM and starts it again; emulated, as on an x86-64 \
-         host, that boot takes far longer. If this command ends first, reims-ctl start {name} \
+         after which this command finishes the VM and starts it again; where TCG emulates the \
+         VM's CPU, that boot takes far longer. If this command ends first, reims-ctl start {name} \
          finishes the VM"
     )
 }
@@ -350,13 +392,12 @@ fn end_or_crash(qmp: &mut qmp::Qmp, every: Duration) -> Result<Option<String>> {
     let mut console = Console::default();
     loop {
         std::thread::sleep(every);
-        let read = json!({ "device": CONSOLE, "size": CONSOLE_SIZE, "format": "base64" });
-        let read = qmp.execute("ringbuf-read", Some(read));
+        let read = read_console(qmp);
         if let Some(reason) = qmp.shut_down() {
             return Ok(Some(reason));
         }
         match read {
-            Ok(piece) if console.crash(&text(&piece)) => {
+            Ok(piece) if console.crash(&piece) => {
                 // A QEMU that ends before it answers was told all the same.
                 let _ = qmp.execute("quit", None);
                 return Ok(Some(CRASHED.into()));
@@ -366,6 +407,23 @@ fn end_or_crash(qmp: &mut qmp::Qmp, every: Duration) -> Result<Option<String>> {
             Err(_) => return qmp.shutdown_reason(),
         }
     }
+}
+
+/// QMP's read of [`CONSOLE`]'s whole buffer.
+fn read_console(qmp: &mut qmp::Qmp) -> Result<String> {
+    let read = json!({ "device": CONSOLE, "size": CONSOLE_SIZE, "format": "base64" });
+    Ok(text(&qmp.execute("ringbuf-read", Some(read))?))
+}
+
+/// What the running `vm`'s guest wrote to its console since the last read, where that goes to
+/// [`CONSOLE`], from a QEMU that answers each question within `wait`; None where it doesn't, and at a
+/// first boot, whose start reads it.
+pub fn console_since(vm: &Vm, wait: Duration) -> Option<String> {
+    if vm.config.profile != Profile::VmappleArm64 || left(vm) {
+        return None;
+    }
+    let mut qmp = qmp::Qmp::connect(&vm.qmp_socket(), wait).ok()?;
+    read_console(&mut qmp).ok()
 }
 
 /// What a read of the console in base64 holds, as text. QEMU's plain answer is a C string and ends
@@ -473,8 +531,12 @@ mod tests {
     }
 
     fn run(fake: &mut Fake) -> (Result<Option<Started>, String>, Vec<String>) {
+        run_vm(&vm(), fake)
+    }
+
+    fn run_vm(vm: &Vm, fake: &mut Fake) -> (Result<Option<Started>, String>, Vec<String>) {
         let mut said = Vec::new();
-        let r = wait_on(&vm(), fake, &mut |s| said.push(s.to_string()));
+        let r = wait_on(vm, fake, &mut |s| said.push(s.to_string()));
         (r.map_err(|e| format!("{e:#}")), said)
     }
 
@@ -766,8 +828,8 @@ mod tests {
         let e = r.unwrap_err();
         assert!(
             e.starts_with(
-                "t reset 3 times in a row before macOS began making its Data volume, so it was \
-                 not started again"
+                "macOS reset t 3 times in a row before it began making its Data volume, so t was \
+                 not started again. "
             ),
             "{e}"
         );
@@ -780,5 +842,51 @@ mod tests {
         assert_eq!(early.len(), 3, "{said:?}");
         assert!(early[0].contains("(1 of 3 such resets in a row)"));
         assert!(early[2].contains("(2 of 3 such resets in a row)"));
+    }
+
+    /// A first boot that macOS's kernel ended with a panic is said to be one, with the panic's own
+    /// words out of the serial log, at each start again and as the wait gives up.
+    #[test]
+    fn a_first_boot_that_macos_stopped_with_an_error_says_so() {
+        let dir = crate::testenv::SocketDir::new("panicked-first-boot");
+        let vm = Vm {
+            dir: dir.0.clone(),
+            ..vm()
+        };
+        std::fs::create_dir_all(vm.logs_dir()).unwrap();
+        assert_eq!(panic(&vm), None);
+        std::fs::write(
+            vm.serial_log(),
+            b"Darwin Kernel Version 26\nno panic here\n",
+        )
+        .unwrap();
+        assert_eq!(panic(&vm), None);
+        let console = b"Darwin Kernel\npanic(cpu 1 caller 0xfffffe0008a1b2c4): zone \xff bound \
+                        @zalloc.c:12\0\r\nDebugger message: panic\npanic(cpu 0 caller 0x1): two\n";
+        std::fs::write(vm.serial_log(), console).unwrap();
+        let said = "zone \u{fffd} bound @zalloc.c:12";
+        assert_eq!(panic(&vm).as_deref(), Some(said));
+        let mut fake = Fake {
+            ends: vec![Some("guest-reset"); 3],
+            finishes: vec![Finish::FirstBootLeft; 3],
+            started: Vec::new(),
+        };
+        let (r, told) = run_vm(&vm, &mut fake);
+        let e = r.unwrap_err();
+        assert!(
+            e.starts_with(&format!(
+                "macOS stopped with an error, \"{said}\", and reset t 3 times in a row"
+            )),
+            "{e}"
+        );
+        assert!(e.contains("serial.log has what macOS said last"), "{e}");
+        assert!(e.contains("reims-ctl report t zips"), "{e}");
+        let again: Vec<&String> = (told.iter())
+            .filter(|s| s.starts_with(&format!("macOS stopped with an error, \"{said}\", before")))
+            .collect();
+        assert_eq!(again.len(), 2, "{told:?}");
+        let long = format!("panic(cpu 0 caller 0x1): {}\n", "é".repeat(PANIC_LEN + 1));
+        std::fs::write(vm.serial_log(), long).unwrap();
+        assert_eq!(panic(&vm), Some(format!("{}...", "é".repeat(PANIC_LEN))));
     }
 }

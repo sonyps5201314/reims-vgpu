@@ -29,8 +29,8 @@
 //!   controller with a line-out codec on that backend, for OpenCore's boot chime: its AudioDxe
 //!   drives HDA, not virtio sound, and x86-64 macOS 26 has no HDA driver, so the guest's only
 //!   output is the virtio device;
-//! - the library's log (`REIMS_VGPU_LOG`) in QEMU's: with logs on at their level, with the
-//!   serial console and timestamps; with logs off its warnings, its GPU's name, how
+//! - the library's log (`REIMS_VGPU_LOG`) in QEMU's, whose lines have their times: with logs on at
+//!   their level, with the serial console; with logs off its warnings, its GPU's name, how
 //!   its window presents, its check of NVIDIA's video and the first times a game took the pointer
 //!   ([`LOGS_OFF`]).
 //!
@@ -109,9 +109,9 @@
 //! has its own xHCI controller with a keyboard and a tablet, given on Linux the seven ports of an
 //! x86-64 VM's below by `-global` (the machine makes the controller itself), and its `uuid` is the
 //! VM's ECID, which the tickets of its macOS are bound to. It runs on HVF on a Mac, with the GIC in the kernel, on
-//! KVM on arm64 Linux, and on TCG, a thread for each vCPU, on x86-64 ([`Profile::accel_arg`]),
-//! where its CPU has no pointer authentication to protect it ([`Profile::emulated_cpu`]),
-//! unless the QEMU has an accelerator of its own for such a VM ([`crate::engine`]). On
+//! KVM on arm64 Linux, and on TCG, a thread for each vCPU, on x86-64, where its
+//! CPU has no pointer authentication to protect it, unless the QEMU has an accelerator of its own
+//! for such a VM ([`crate::engine`]). On
 //! Linux its RAM is a shared memfd allocated whole as QEMU starts, and on Windows a
 //! pagefile-backed section committed whole then, both as the x86-64 machine's.
 //! On a Linux host it takes the host's USB devices as an x86-64 VM does, on that controller's
@@ -203,9 +203,11 @@ pub struct Ctx {
     /// ([`crate::create::cpu_layout`]).
     pub host_cores: Option<crate::create::HostCores>,
     pub qemu: PathBuf,
-    /// The accelerator of that QEMU's own that runs an arm64 VM on an x86-64 host, where it has one
-    /// ([`crate::engine::found`]).
+    /// The accelerator of that QEMU's own that runs this arm64 VM on an x86-64 host, where it has one
+    /// ([`crate::engine::for_vm`]).
     pub engine: Option<String>,
+    /// Where that accelerator keeps what it translates ([`crate::engine::store`]).
+    pub engine_store: Option<PathBuf>,
     /// Whether an arm64 VM's tablet holds moves of the pointer ([`TABLET_HOLD_US`]): where its CPU
     /// is emulated ([`crate::engine::emulated`]) and QEMU's tablet can.
     pub tablet_holds: bool,
@@ -286,6 +288,8 @@ pub struct Ctx {
     /// The host's Wi-Fi and Bluetooth a VM with wireless on is given at this start
     /// ([`crate::wireless::given`]).
     pub wireless: crate::wireless::Given,
+    /// The bridge a bridged VM's card is on ([`crate::bridge::named`]).
+    pub bridge: String,
     /// The host's camera the guest is given at this start ([`crate::webcam::given`]).
     pub webcam: Option<UsbDevice>,
     /// The file the VM's Bluetooth adapter has its address from
@@ -781,7 +785,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     host_disks(vm, ctx, &mut push)?;
     if c.network.enabled {
-        push(&["-netdev", &netdev(vm)]);
+        push(&["-netdev", &netdev(vm, ctx)]);
         // With the host's Wi-Fi, both cards are on the one user networking, by a hub: the
         // forwards then reach the guest by whichever card it uses.
         let card = if ctx.wireless.wifi {
@@ -932,15 +936,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     let mem = format!("{}M", c.memory_mib);
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    // An accelerator of QEMU's own has the processor it runs the guest on, so the VM names none.
-    if let Some(engine) = &ctx.engine {
-        push(&["-accel", engine]);
-    } else {
-        push(&["-accel", c.profile.accel_arg(ctx.host)]);
-        if let Some(cpu) = c.profile.emulated_cpu(ctx.host) {
-            push(&["-cpu", cpu]);
-        }
-    }
+    let engine = ctx.engine.as_deref();
+    let cpu = crate::engine::args(c.profile, ctx.host, engine, ctx.engine_store.as_deref());
+    push(&cpu.iter().map(String::as_str).collect::<Vec<_>>());
     let mut machine = format!("vmapple,uuid=0x{:016x}", v.ecid);
     let ram = ram(c, &mem, ctx);
     if let Some((named, _)) = &ram {
@@ -1002,7 +1000,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             read_ahead(ctx)
         ),
     ]);
-    let card = nic(vm, ctx.wireless.wifi);
+    let card = nic(vm, ctx);
     push(&card.iter().map(String::as_str).collect::<Vec<_>>());
     push(&[
         "-device",
@@ -1053,21 +1051,22 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 /// An arm64 VM's network card, virtio-net with the VM's MAC and no option ROM, at the same place
 /// in the command line whether networking is on or off, so the guest finds it at the same address
 /// either way. With networking on, the card is on user networking ([`netdev`]), which it shares with
-/// the host's Wi-Fi where the VM has that (`wifi`, [`shared_netdevs`]). With networking
+/// the host's Wi-Fi where the VM has that ([`shared_netdevs`]), or on the host's network where
+/// the VM is bridged. With networking
 /// off it is on no backend at all: QEMU drops what the guest sends on it and gives it nothing
 /// (`net/net.c`, a NIC without a peer), and warns of the card as it starts; `-nic none`
 /// ([`common`]) keeps QEMU's default NIC on user networking off the machine. macOS needs the card
 /// to start its display: arm64 macOS 27.3's time-sync clock manager takes its identity from an
 /// Ethernet interface, and with none its window server never starts (docs/qemu.md, "arm64
 /// guests: the network card").
-fn nic(vm: &Vm, wifi: bool) -> Vec<String> {
+fn nic(vm: &Vm, ctx: &Ctx) -> Vec<String> {
     let c = &vm.config;
     let mut a: Vec<String> = Vec::new();
     let mut peer = String::new();
     if c.network.enabled {
-        a.extend(["-netdev".to_string(), netdev(vm)]);
+        a.extend(["-netdev".to_string(), netdev(vm, ctx)]);
         peer = "netdev=net0,".to_string();
-        if wifi {
+        if ctx.wireless.wifi {
             for port in shared_netdevs() {
                 a.extend(["-netdev".to_string(), port]);
             }
@@ -1137,7 +1136,12 @@ fn bluetooth_arg(mac: &str, ctx: &Ctx) -> String {
     arg
 }
 
-fn netdev(vm: &Vm) -> String {
+/// What the network card is on: user networking, with the VM's forwards, or for a bridged VM the
+/// host's bridge ([`crate::bridge`]), on which QEMU's helper puts it, and which has no forwards.
+fn netdev(vm: &Vm, ctx: &Ctx) -> String {
+    if vm.config.network.is_bridged() {
+        return bridge_netdev(&ctx.bridge);
+    }
     let mut n = "user,id=net0,ipv6=off".to_string();
     if let Some(p) = vm.config.network.ssh_port {
         n.push_str(&format!(
@@ -1149,6 +1153,12 @@ fn netdev(vm: &Vm) -> String {
         n.push_str(&format!(",hostfwd={}", f.hostfwd()));
     }
     n
+}
+
+/// The netdev of a card on the host's bridge `name`.
+pub fn bridge_netdev(name: &str) -> String {
+    let helper = opt(crate::bridge::HELPER);
+    format!("bridge,id=net0,br={},helper={helper}", opt(name))
 }
 
 /// The VM's audio backend: its own, else the host's default.
@@ -1464,7 +1474,7 @@ pub fn has_sound(vm: &Vm, host: Host, engine: Option<&str>) -> bool {
 /// on `host`, whatever its audio setting.
 pub fn silent(profile: Profile, host: Host, engine: Option<&str>) -> Option<&'static str> {
     crate::engine::emulated(profile, host, engine)
-        .then_some("an arm64 VM has sound only on a Mac or an arm64 Linux host")
+        .then_some("QEMU's emulation (TCG) gives an arm64 VM no sound")
 }
 
 /// What a VM of `profile` lacks of its sound on `host`, and why, as its create says it.
@@ -1556,22 +1566,29 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let qemu_window = !c.graphics().library() && ctx.screen && !ctx.headless;
     push(&["-display", if qemu_window { "gtk" } else { "none" }]);
     // At an arm64 VM's first boot the guest's kernel writes its console to the serial port
-    // (crate::prebuilt), which goes nowhere: a report takes every log of the VM's
-    // (crate::logs::bundle). Where the host's CPU doesn't run the VM it goes to a buffer in QEMU's
-    // memory, which the start reads for the crash that boot can meet there (crate::first_boot).
-    let first_boot = c.profile == Profile::VmappleArm64 && crate::first_boot::left(vm);
-    if first_boot && crate::first_boot::reads_console(vm, ctx.host) {
+    // (crate::prebuilt), which goes to a buffer in QEMU's memory, for the crash that boot can meet
+    // where the host's CPU doesn't run the VM, and to the serial log, whatever the VM's logs are set
+    // to: a kernel that panics resets the VM, which ends QEMU, and the log alone keeps what it said.
+    // One of a boot that went well goes as the VM is finished (crate::first_boot). With logs off, an
+    // arm64 VM's later starts have the buffer alone, for a report (crate::logs).
+    let arm64 = c.profile == Profile::VmappleArm64;
+    let first_boot = arm64 && crate::first_boot::left(vm);
+    if first_boot || arm64 && !c.logs.enabled {
         let (id, size) = (crate::first_boot::CONSOLE, crate::first_boot::CONSOLE_SIZE);
-        push(&["-chardev", &format!("ringbuf,id={id},size={size}")]);
+        let log = match first_boot {
+            true => format!(",logfile={}", optp(&vm.serial_log())),
+            false => String::new(),
+        };
+        push(&["-chardev", &format!("ringbuf,id={id},size={size}{log}")]);
         push(&["-serial", &format!("chardev:{id}")]);
-    } else if c.logs.enabled && !first_boot {
+    } else if c.logs.enabled {
         push(&["-serial", &format!("file:{}", vm.serial_log().display())]);
     } else {
         push(&["-serial", "none"]);
     }
-    if c.logs.enabled {
-        push(&["-msg", "timestamp=on"]);
-    }
+    // QEMU's own lines are in the log whatever the VM's logs are set to, and a report sets their times
+    // beside the library's and the kernel's.
+    push(&["-msg", "timestamp=on"]);
     push(&["-monitor", "none"]);
     push(&[
         "-qmp",
@@ -1894,6 +1911,7 @@ pub(crate) mod tests {
                 audio: Audio::default(),
                 network: Network {
                     enabled: true,
+                    bridged: false,
                     mac: "52:54:00:aa:bb:cc".into(),
                     ssh_port: Some(2326),
                     forwards: Vec::new(),
@@ -1927,6 +1945,7 @@ pub(crate) mod tests {
             host_cores: None,
             qemu: "/q/bin/qemu".into(),
             engine: None,
+            engine_store: None,
             tablet_holds: false,
             audio_backend: "pipewire".into(),
             sound: crate::os::SoundDevices {
@@ -1960,6 +1979,7 @@ pub(crate) mod tests {
             disk_counts_lazily: false,
             starts: None,
             wireless: Default::default(),
+            bridge: "br0".into(),
             webcam: None,
             bluetooth_address: None,
             bluetooth_sets: false,
@@ -1980,6 +2000,7 @@ pub(crate) mod tests {
             aux: "aux.img".into(),
             ecid: 0x9e35_f01e_dc0c_5536,
             serial: None,
+            sip_off: false,
         });
         // The command lines below are a VM's without audio; arm64_with_audio_has_virtio_sound
         // adds it.
@@ -2036,8 +2057,12 @@ pub(crate) mod tests {
             "loader,file=/d/prebuilt/Config-0123456789abcdef.cpio,addr=0x120000000,force-raw=on",
             "-display",
             "none",
+            "-chardev",
+            "ringbuf,id=console,size=1048576",
             "-serial",
-            "none",
+            "chardev:console",
+            "-msg",
+            "timestamp=on",
             "-monitor",
             "none",
             "-qmp",
@@ -2618,6 +2643,8 @@ pub(crate) mod tests {
             "none",
             "-serial",
             "none",
+            "-msg",
+            "timestamp=on",
             "-monitor",
             "none",
             "-qmp",
@@ -3203,41 +3230,46 @@ pub(crate) mod tests {
         );
     }
 
-    /// The console the guest's kernel writes at an arm64 VM's first boot is in no log of the VM's,
-    /// so in no report: that boot's serial port goes nowhere with the VM's logs on too, whose
-    /// other lines stay as they are, and where QEMU emulates the CPU to a buffer in QEMU's
-    /// memory, for the start that waits on that boot. The boots after it write serial.log.
+    /// The console the guest's kernel writes at an arm64 VM's first boot goes to serial.log with the
+    /// VM's logs off too, on every host, since a panic there ends QEMU, and what its memory alone
+    /// held would be lost; and to a buffer in QEMU's memory, for the start that waits on that boot. The
+    /// boots after it write serial.log where the logs are on, and the buffer alone where they are off.
     #[test]
-    fn an_arm64_first_boot_writes_no_serial_log() {
+    fn an_arm64_first_boots_console_outlives_its_qemu() {
         use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
         let dir = crate::testenv::SocketDir::new("first-boot-serial");
         let mut vm = arm64_vm();
-        vm.dir = dir.0.clone();
-        vm.config.logs.enabled = true;
-        let file = format!("file:{}", vm.serial_log().display());
-        let after = invocation(&vm, &arm64_ctx(mac())).unwrap().args;
-        assert!(after.contains(&file), "{after:?}");
-        for f in [EACS_ISC, EACS_AUX] {
-            std::fs::write(vm.dir.join(f), "").unwrap();
-        }
-        let first = invocation(&vm, &arm64_ctx(mac())).unwrap().args;
-        assert!(has(&first, &["-serial", "none"]), "{first:?}");
-        assert!(!first.iter().any(|a| a.contains("serial.log")), "{first:?}");
-        assert!(has(&first, &["-msg", "timestamp=on"]), "{first:?}");
+        vm.dir = dir.0.join("a, comma");
+        std::fs::create_dir_all(&vm.dir).unwrap();
         let linux = Host {
             os: Os::Linux,
             arch: crate::host::Arch::X86_64,
         };
-        let emulated = invocation(&vm, &arm64_ctx(linux)).unwrap().args;
-        let ring = ["-chardev", "ringbuf,id=console,size=1048576"];
-        assert!(has(&emulated, &ring), "{emulated:?}");
-        assert!(
-            has(&emulated, &["-serial", "chardev:console"]),
-            "{emulated:?}"
-        );
-        assert!(!emulated.iter().any(|a| a.contains("serial.log")));
-        for args in [&first, &after] {
-            assert!(!args.iter().any(|a| a.contains("ringbuf")), "{args:?}");
+        let serial = |vm: &Vm, host| {
+            let args = invocation(vm, &arm64_ctx(host)).unwrap().args;
+            let after = |flag: &str| {
+                let at = args.iter().position(|a| a == flag);
+                at.map(|at| args[at + 1].clone())
+            };
+            (after("-serial").unwrap(), after("-chardev"))
+        };
+        let buffer = "ringbuf,id=console,size=1048576";
+        let log = vm.serial_log().display().to_string();
+        let console = || String::from("chardev:console");
+        for host in [mac(), linux] {
+            vm.config.logs.enabled = true;
+            assert_eq!(serial(&vm, host), (format!("file:{log}"), None));
+            vm.config.logs.enabled = false;
+            assert_eq!(serial(&vm, host), (console(), Some(buffer.into())));
+        }
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::write(vm.dir.join(f), "").unwrap();
+        }
+        // QEMU reads two commas as one.
+        let kept = format!("{buffer},logfile={}", log.replace(',', ",,"));
+        for (host, logs) in [(mac(), true), (mac(), false), (linux, true), (linux, false)] {
+            vm.config.logs.enabled = logs;
+            assert_eq!(serial(&vm, host), (console(), Some(kept.clone())));
         }
     }
 
@@ -3291,6 +3323,8 @@ pub(crate) mod tests {
             env["REIMS_VGPU_LOG"].clone()
         };
         assert!(!vm.config.logs.enabled);
+        let args = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(&args, &["-msg", "timestamp=on"]), "{args:?}");
         assert_eq!(
             level(&vm),
             "warn,reims_vgpu_vulkan::device_choice=info,\
@@ -3521,6 +3555,34 @@ pub(crate) mod tests {
             assert!(has(&a, &["-nic", "none"]), "{a:?}");
             let n = a.iter().filter(|x| x.contains("net-pci")).count();
             assert_eq!(n, cards, "{a:?}");
+        }
+    }
+
+    /// A bridged VM's card is on the host's bridge by root's copy of QEMU's helper, on both machines,
+    /// with none of its forwards; and off, it is on nothing, as another VM's.
+    #[test]
+    fn a_bridged_card_is_on_the_hosts_bridge() {
+        for (mut vm, mut ctx) in [(q35_vm(), ctx(linux())), (arm64_vm(), arm64_ctx(linux()))] {
+            vm.config.network.bridged = true;
+            vm.config.network.ssh_port = Some(2326);
+            ctx.bridge = "br,0".into();
+            let args = invocation(&vm, &ctx).unwrap().args;
+            let netdevs: Vec<_> = (args.iter().zip(&args[1..]))
+                .filter(|(a, _)| *a == "-netdev")
+                .map(|(_, n)| n.as_str())
+                .collect();
+            let helper = "/usr/local/lib/reims-ctl/libexec/qemu-bridge-helper";
+            assert_eq!(
+                netdevs,
+                [format!("bridge,id=net0,br=br,,0,helper={helper}")]
+            );
+            assert!(
+                args.iter()
+                    .any(|a| a.starts_with("virtio-net-pci,netdev=net0,"))
+            );
+            vm.config.network.enabled = false;
+            let args = invocation(&vm, &ctx).unwrap().args;
+            assert!(!args.iter().any(|a| a == "-netdev"), "{args:?}");
         }
     }
 
@@ -4516,7 +4578,7 @@ pub(crate) mod tests {
         };
         let mut arm = arm64_vm();
         arm.config.audio.enabled = true;
-        let none = "off: an arm64 VM has sound only on a Mac or an arm64 Linux host";
+        let none = "off: QEMU's emulation (TCG) gives an arm64 VM no sound";
         assert_eq!(said(&arm, linux()), none);
         assert_eq!(said(&arm, mac()), "on");
         arm.config.audio.backend = Some("coreaudio".into());

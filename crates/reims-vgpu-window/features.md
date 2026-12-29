@@ -440,6 +440,10 @@ Unset or unparsable values give the defaults below.
   mode gives no rate, the highest of the screen's modes of its size, else
   60 Hz. With no host screen (as for a VM started from an ssh shell, with no
   window system to reach), 60 Hz. A titled window offers that rate alone.
+  On Windows the rate is the one Windows gives the screen's active mode, with
+  SDL's fraction where the two agree (59.94 for Windows' 59 or 60): SDL's own
+  can be another mode's. Where Windows gives none, or for another size than
+  SDL's, it is SDL's.
   The screen is the one the window system says the window is on: the one it
   opens on, then another each time the window system says the window moved
   to another screen, or the screens change, and at no other time. So moving
@@ -456,6 +460,8 @@ Unset or unparsable values give the defaults below.
   told last, so the guest is told nothing and keeps a rate chosen in its
   Displays settings; once a screen is back the window follows it again.
   `test: screens::a_screen_runs_at_its_current_mode_s_rate`,
+  `test: native::windows::the_active_mode_corrects_a_different_rate_in_both_directions`,
+  `test: native::windows::a_missing_active_rate_or_a_changed_size_keeps_the_sdl_rate`,
   `test: native::sdl_thread::ui::a_window_keeps_its_screen_and_layout_while_the_host_has_none`,
   `test: handle::a_window_is_on_the_screen_its_os_last_told`,
   `test: native::sdl_thread::ui::a_titled_window_opens_on_the_screen_its_display_is_told`,

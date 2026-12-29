@@ -742,7 +742,7 @@ pub fn stopped_why(vm: &Vm) -> Option<String> {
 
 /// What the lists say of the first boot of the stopped `vm`, which is left
 /// ([`crate::first_boot::left`]): that a start finishes it, and what ended its last run where that
-/// was reims-vgpu's fatal error or want of memory. That boot ends at the guest's reset, which QEMU
+/// was reims-vgpu's fatal error, want of memory or macOS's own panic. That boot ends at the guest's reset, which QEMU
 /// does not trace, so a log that tells no end is no sign of a crash there.
 pub fn first_boot_left(vm: &Vm) -> String {
     let finishes = format!("unfinished: reims-ctl start {} finishes it", vm.name());
@@ -750,7 +750,12 @@ pub fn first_boot_left(vm: &Vm) -> String {
         Some(end) if matches!(end.end, End::Fault | End::OutOfMemory) => {
             format!("{finishes}. Its last run: {}", end.why)
         }
-        _ => finishes,
+        _ => match crate::first_boot::panic(vm) {
+            Some(said) => {
+                format!("{finishes}. At its last run macOS stopped with an error: {said}")
+            }
+            None => finishes,
+        },
     }
 }
 
@@ -963,6 +968,7 @@ fn preflight_on(
 ) -> Result<()> {
     let c = &vm.config;
     c.check()?;
+    c.check_cpus_started(crate::create::host_cpus())?;
     if !crate::host::Profile::supported_on(host).contains(&c.profile) {
         bail!("{}", crate::host::UNSUPPORTED);
     }
@@ -1014,6 +1020,7 @@ fn preflight_on(
     // it was given; so are its USB devices that hold one.
     crate::disks::check_start(vm, host)?;
     crate::usb::check_start(vm)?;
+    crate::bridge::preflight(vm, host)?;
     if c.profile == Profile::VmappleArm64
         && let Some(why) = crate::host::arm64_cpu_problem(host)
     {
@@ -1232,6 +1239,11 @@ pub fn most_mapped(
         .unwrap_or(new)
 }
 
+/// The groups an account can join to open `/dev/udmabuf` or a render node: those that distributions
+/// have for such devices. Another that owns one, as a container's own group of the host's number,
+/// can open far more (disk, kmem), so nothing here says to join it.
+const DEVICE_GROUPS: [&str; 3] = ["kvm", "render", "video"];
+
 /// What keeps the library from opening `/dev/udmabuf`, which every Linux host needs: the guest's
 /// memory reaches the GPU through it, and without it the library's views of that memory take a
 /// kernel mapping per 4 KiB page, past `vm.max_map_count` at 3840 x 2160 even at the guest's
@@ -1284,9 +1296,15 @@ pub fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ss
     if e.kind() != std::io::ErrorKind::PermissionDenied {
         return format!("/dev/udmabuf doesn't open ({e}): {WHY}. {load}");
     }
-    if gid == 0 {
+    if !DEVICE_GROUPS.contains(&name.as_str()) {
+        let whose = match gid {
+            0 => format!("Only root can open /dev/udmabuf ({e})"),
+            _ => format!(
+                "You can't open /dev/udmabuf ({e}), and its group, {name}, is not one to join for it"
+            ),
+        };
         return format!(
-            "Only root can open /dev/udmabuf ({e}): {WHY}. Give it to the kvm group with a udev \
+            "{whose}: {WHY}. Give it to the kvm group with a udev \
              rule, a file in /etc/udev/rules.d holding KERNEL==\"udmabuf\", GROUP=\"kvm\", \
              MODE=\"0660\", add yourself to kvm (sudo usermod -aG kvm $USER), and restart"
         );
@@ -1344,9 +1362,16 @@ pub fn closed_render_node() -> Option<String> {
 /// whether reims-ctl runs over ssh.
 pub fn render_node_message(node: &Path, gid: u32, group: &str, over_ssh: bool) -> String {
     let node = node.display();
-    if gid == 0 {
+    if !DEVICE_GROUPS.contains(&group) {
+        let whose = match gid {
+            0 => format!("only root can open {node}, which your GPU's driver needs"),
+            _ => format!(
+                "you can't open {node}, which your GPU's driver needs, and its group, {group}, is \
+                 not one to join for it"
+            ),
+        };
         return format!(
-            "only root can open {node}, which your GPU's driver needs. Give it to the render group \
+            "{whose}. Give it to the render group \
              with a udev rule, a file in /etc/udev/rules.d holding SUBSYSTEM==\"drm\", \
              KERNEL==\"renderD*\", GROUP=\"render\", MODE=\"0660\", add yourself to render (sudo \
              usermod -aG render $USER), and restart"
@@ -1525,13 +1550,14 @@ pub fn problems(vm: &Vm, host: Host) -> Vec<String> {
 /// Warnings about the host, or the guest's last boot, for a start that would still work, which a
 /// start prints before it runs QEMU, the interface shows in the VM's view and a report lists
 /// (`reims-ctl report` prints the AES one in the terminal too):
-/// that this host gives VMs no AES instructions ([`aes_note`]), an accelerator its QEMU lists and
-/// can't run with ([`crate::engine::refused_note`]), the sound's, what of the host's
+/// that this host gives VMs no AES instructions ([`aes_note`]), why TCG runs it where its QEMU
+/// lists an accelerator that could ([`crate::engine::note`]), the sound's, what of the host's
 /// Wi-Fi and Bluetooth a VM with wireless on does without ([`crate::wireless::left_out`]), and the
 /// rest, which are about the library, which a VM on VMware SVGA does not run.
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
     let mut w = warnings_on(vm, host, crate::host::host_aes());
     w.extend(crate::wireless::left_out(vm, host));
+    w.extend(crate::bridge::notes(vm, host));
     w
 }
 
@@ -1557,9 +1583,9 @@ pub fn aes_note(vm: &Vm, aes: Option<bool>) -> Option<String> {
 fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
     let mut w = Vec::new();
     w.extend(aes_note(vm, aes));
-    let found = crate::engine::installed(vm.config.profile, host);
-    w.extend(crate::engine::refused_note(&found));
-    if crate::qemu::has_sound(vm, host, found.name.as_deref())
+    w.extend(crate::engine::note(vm, host));
+    let engine = crate::engine::installed_for(vm, host).name;
+    if crate::qemu::has_sound(vm, host, engine.as_deref())
         && let Ok(qemu) = crate::install::qemu_binary(vm.config.profile)
     {
         let backends = crate::install::audio_backends(&qemu);
@@ -2122,15 +2148,16 @@ fn context_of(
         std::thread::spawn(move || starts(&vm, &qemu))
     };
     let engine = {
-        let (profile, qemu) = (vm.config.profile, qemu.clone());
+        let (vm, qemu) = (vm.clone(), qemu.clone());
         std::thread::spawn(move || {
-            let engine = crate::engine::found(profile, host, &qemu).name;
-            let holds = tablet_holds(profile, host, engine.as_deref(), &qemu);
-            (engine, holds)
+            let engine = crate::engine::for_vm(&vm, host, &qemu).name;
+            let holds = tablet_holds(vm.config.profile, host, engine.as_deref(), &qemu);
+            let store = (engine.as_ref()).and_then(|e| crate::engine::store(&vm, host, e, &qemu));
+            (engine, store, holds)
         })
     };
     let (smbios_error_correction, smbios_memory_slots) = smbios_of_the_model(vm, &qemu);
-    let (engine, tablet_holds) = engine.join().unwrap_or_default();
+    let (engine, engine_store, tablet_holds) = engine.join().unwrap_or_default();
     Ctx {
         host,
         host_cpus: crate::create::host_cpus(),
@@ -2165,6 +2192,7 @@ fn context_of(
         smbios_error_correction,
         smbios_memory_slots,
         engine,
+        engine_store,
         tablet_holds,
         cpu_brand: crate::host::cpu_brand(),
         keyboard: keyboard(&qemu),
@@ -2181,6 +2209,7 @@ fn context_of(
         disk_counts_lazily: crate::snapshot::counts_lazily(&vm.disk()),
         bluetooth_address: crate::wireless::address_file(vm, wireless.bluetooth, &qemu),
         webcam: crate::webcam::given(vm, host),
+        bridge: crate::bridge::named(),
         bluetooth_sets: wireless.bluetooth && crate::bluetooth_advertising::told(vm),
         wireless,
         starts: starts.join().unwrap_or_default(),
@@ -2666,7 +2695,8 @@ fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
     }
     std::fs::create_dir_all(vm.logs_dir())?;
     rotate(&vm.qemu_log());
-    if vm.config.logs.enabled {
+    // With logs off a report writes an arm64 VM's there ([`crate::logs`]).
+    if vm.config.logs.enabled || vm.config.profile == Profile::VmappleArm64 {
         rotate(&vm.serial_log());
     }
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
@@ -3532,6 +3562,7 @@ fn bring_back(
         );
     }
     let saved = crate::suspend::open(vm)?;
+    crate::bridge::goes_back(vm, host, &saved.args())?;
     if !extras.is_none() || (headless && !saved.headless()) {
         bail!(
             "{name} is suspended and comes back as it ran, so --headless, --extra-args and --env \
@@ -3606,7 +3637,7 @@ fn script_failed(saved: &crate::suspend::Saved, came: &CameUp) -> bool {
 
 /// Runs `inv`, a QEMU command of `vm`'s, and waits until it answers QMP: its pid, and what the
 /// start says of how it was launched ([`launch_note`]), of the memory it leaves the host
-/// ([`short_host_note`]) and of sound nobody hears ([`qemu::unheard_note`]). A start Windows refused the VM's RAM runs once more after a wait
+/// ([`short_host_note`], [`commit_note`]) and of sound nobody hears ([`qemu::unheard_note`]). A start Windows refused the VM's RAM runs once more after a wait
 /// ([`retry_after`]), and one that did not load every Vulkan driver, on which the library opened no
 /// GPU, once more with every driver ([`every_driver_after`]). A VM brought back whose script did not
 /// run its QEMU as it ran ([`script_failed`]) is started once more by QEMU itself. Where another
@@ -3642,8 +3673,13 @@ fn run_qemu(
     let free = crate::os::memory_free_mib();
     let saved = crate::suspend::saved(vm);
     let ram = vm.config.memory_mib;
-    let short = free
-        .and_then(|free| short_host_note(vm.name(), ram, free, saved))
+    let engine = crate::engine::of_args(&inv.args);
+    let beside = crate::engine::beside_ram_mib(vm.config.profile, host, engine.as_deref());
+    let commits = crate::engine::commits_mib(ram, vm.config.profile, host, engine.as_deref());
+    let short = commits
+        .zip(crate::os::memory_room_mib())
+        .and_then(|(takes, room)| commit_note(vm.name(), takes, room, saved))
+        .or_else(|| short_host_note(vm.name(), ram, beside, free?, saved))
         .or_else(|| {
             // A suspended VM's RAM can't change, and its start before the suspend said so.
             let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
@@ -3685,6 +3721,9 @@ fn run_qemu(
         }
         if let Some(n) = &short {
             writeln!(log, "warning: {n}")?;
+        }
+        if let Some(monitor) = crate::engine::monitor_line(&inv.program, &inv.args) {
+            writeln!(log, "{monitor}")?;
         }
         log.write_all(inv.shell_script("the command").as_bytes())?;
         writeln!(log, "----")?;
@@ -4018,6 +4057,9 @@ fn begin_script_log(vm: &Vm, headless: bool, command: &Invocation) -> Result<()>
         writeln!(log, "{HEADLESS_START}")?;
     }
     writeln!(log, "{SCRIPT_START}")?;
+    if let Some(monitor) = crate::engine::monitor_line(&command.program, &command.args) {
+        writeln!(log, "{monitor}")?;
+    }
     log.write_all(command.shell_script("the command").as_bytes())?;
     writeln!(log, "----")?;
     Ok(())
@@ -4166,11 +4208,11 @@ const NO_DRIVER: &str = "Unable to find a Vulkan driver";
 
 /// How long a start waits before it runs QEMU once more, after its `tries`th try ended `how`
 /// ([`ram_refused`]): [`COMMIT_RETRY`] after a first try Windows refused the VM's RAM
-/// ([`RamRefused::Commit`]); otherwise no more tries, and a second refusal among them ends the
+/// or what goes with it ([`RamRefused::commits`]); otherwise no more tries, and a second refusal among them ends the
 /// start with [`memory_note`]. A user's start refused so worked when it was run again 29 s
 /// later, as what Windows can commit grows where it grows a page file it manages.
 pub fn retry_after(how: Option<RamRefused>, tries: u32) -> Option<Duration> {
-    (how == Some(RamRefused::Commit) && tries == 1).then_some(COMMIT_RETRY)
+    (how.is_some_and(RamRefused::commits) && tries == 1).then_some(COMMIT_RETRY)
 }
 
 /// How long a start Windows refused the VM's RAM waits before it runs QEMU once more
@@ -4715,6 +4757,16 @@ pub enum RamRefused {
     /// limit, the host's RAM and page file together, and refuses past it (a 32 GiB VM's start
     /// a user met failed so, with "Failed to CreateFileMapping: Insufficient system resources").
     Commit,
+    /// On Windows, the RAM was committed, and what runs the VM's CPU found too little left for itself
+    /// ([`crate::engine::NO_MEMORY`]).
+    Beside,
+}
+
+impl RamRefused {
+    /// Whether it was Windows' commit limit.
+    fn commits(self) -> bool {
+        matches!(self, RamRefused::Commit | RamRefused::Beside)
+    }
 }
 
 /// Whether `log`, the tail of QEMU's log of a start it did not survive, shows it ended for want
@@ -4734,6 +4786,9 @@ pub fn ram_refused(log: &str, profile: Profile, host: Host) -> Option<RamRefused
     }
     let says = |s: &str| log.lines().any(|l| l.contains(s));
     if profile.section_ram(host) {
+        if says(crate::engine::NO_MEMORY) {
+            return Some(RamRefused::Beside);
+        }
         return says("Cannot set up guest memory 'ram'").then_some(RamRefused::Commit);
     }
     if log.lines().last().is_some_and(|l| l.trim() == "----") {
@@ -4756,36 +4811,65 @@ fn gib(mib: u64) -> String {
 /// guest out of it too, about 1 GiB in use on a Radeon 780M (measured).
 const HOST_KEEPS_MIB: u64 = 2048;
 
-/// What a start says where the VM's RAM, `memory_mib`, leaves the host less than
+/// What a start says where the VM's RAM, `memory_mib`, and the `beside_mib` that what runs it takes
+/// beside that, at most ([`crate::engine::beside_ram_mib`]), leave the host less than
 /// [`HOST_KEEPS_MIB`] of the memory it can give now, `free_mib` ([`crate::os::memory_free_mib`]),
 /// and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
 /// it. `reims-ctl set`, which gives a VM less, refuses a suspended one (`saved`). None where the
 /// host keeps enough.
-pub fn short_host_note(name: &str, memory_mib: u64, free_mib: u64, saved: bool) -> Option<String> {
-    let left = free_mib.saturating_sub(memory_mib);
+pub fn short_host_note(
+    name: &str,
+    memory_mib: u64,
+    beside_mib: u64,
+    free_mib: u64,
+    saved: bool,
+) -> Option<String> {
+    let left = free_mib.saturating_sub(memory_mib + beside_mib);
     if left >= HOST_KEEPS_MIB {
         return None;
     }
-    let ram = gib(memory_mib);
-    let short = match left {
-        0 => format!(
-            "takes {ram} of RAM, and this host has {} free",
-            gib(free_mib)
-        ),
+    let ram = match beside_mib {
+        0 => format!("{} of RAM", gib(memory_mib)),
         _ => format!(
-            "takes {ram} of RAM, which leaves this host {} free",
-            gib(left)
+            "{} of RAM and up to {} more as it runs",
+            gib(memory_mib),
+            gib(beside_mib)
         ),
     };
-    let less = if saved {
-        String::from("as its RAM can't change while it is suspended")
-    } else {
-        format!("or give the VM less with reims-ctl set {name} --memory SIZE")
+    let short = match left {
+        0 => format!("takes {ram}, and this host has {} free", gib(free_mib)),
+        _ => format!("takes {ram}, which leaves this host {} free", gib(left)),
     };
     Some(format!(
         "{name} {short}, so the whole computer may become slow or stop responding: close programs, \
-         {less}"
+         {}",
+        or_less(name, saved)
     ))
+}
+
+/// How a VM's RAM is made less, as the notes on a host's memory say it after "close programs".
+fn or_less(name: &str, saved: bool) -> String {
+    if saved {
+        String::from("as its RAM can't change while it is suspended")
+    } else {
+        format!("or give the VM less with reims-ctl set {name} --memory SIZE")
+    }
+}
+
+/// What a start says where the VM may commit up to `takes_mib` on Windows
+/// ([`crate::engine::commits_mib`]), more than Windows can commit now, `room_mib`
+/// ([`crate::os::memory_room_mib`]), and what to do. The VM is started all the same: QEMU ends at once
+/// where Windows gives it too little to begin with, and says so ([`ram_refused`]).
+pub fn commit_note(name: &str, takes_mib: u64, room_mib: u64, saved: bool) -> Option<String> {
+    (room_mib < takes_mib).then(|| {
+        format!(
+            "{name} may take up to {} of memory, and Windows has {} left to give, its page file \
+             included, so the VM may not start, or may run out of memory later: close programs, {}",
+            gib(takes_mib),
+            gib(room_mib),
+            or_less(name, saved)
+        )
+    })
 }
 
 /// What a start adds where QEMU ended for want of host memory for the VM's RAM, `how`
@@ -4811,14 +4895,28 @@ pub fn memory_note(
              memory"
         }
         RamRefused::Allocation => "QEMU could not allocate the VM's RAM",
-        RamRefused::Commit => {
+        RamRefused::Commit | RamRefused::Beside => {
+            let beside = match how {
+                RamRefused::Beside => crate::engine::OWN_LEAST_MIB,
+                _ => 0,
+            };
+            let (what, and) = match beside {
+                0 => (format!("its {need} of RAM"), ""),
+                _ => (
+                    format!(
+                        "{need} of RAM and the {} or more that Rootstock takes beside it",
+                        gib(beside)
+                    ),
+                    ", and Rootstock's memory with it,",
+                ),
+            };
             let commit = format!(
-                "Windows did not give {name} its {need} of RAM: QEMU commits all of a VM's RAM \
+                "Windows did not give {name} {what}: QEMU commits all of a VM's RAM{and} \
                  as it starts, against Windows' commit limit (the host's RAM and page file \
                  together)"
             );
             return match room_mib {
-                Some(r) if r >= memory_mib => format!(
+                Some(r) if r >= memory_mib + beside => format!(
                     "{commit}, and Windows can commit {} more now, enough for it, so starting it \
                      again may work. If it does not, close programs to free memory{less}",
                     gib(r)
@@ -6786,9 +6884,9 @@ mod tests {
     /// for a suspended VM, which the command refuses; one that leaves 2 GiB says nothing.
     #[test]
     fn a_start_that_leaves_the_host_short_of_memory_says_so() {
-        assert_eq!(short_host_note("mac", 8192, 10240, false), None);
+        assert_eq!(short_host_note("mac", 8192, 0, 10240, false), None);
         assert_eq!(
-            short_host_note("mac", 8192, 9728, false).as_deref(),
+            short_host_note("mac", 8192, 0, 9728, false).as_deref(),
             Some(
                 "mac takes 8 GB of RAM, which leaves this host 1.5 GB free, so the whole \
                  computer may become slow or stop responding: close programs, or give the VM less \
@@ -6796,16 +6894,38 @@ mod tests {
             )
         );
         for free in [8192, 3584] {
-            let note = short_host_note("mac", 8192, free, false).unwrap();
+            let note = short_host_note("mac", 8192, 0, free, false).unwrap();
             let has = format!(
                 "mac takes 8 GB of RAM, and this host has {} free",
                 gib(free)
             );
             assert!(note.starts_with(&has), "{note}");
         }
-        let note = short_host_note("mac", 8192, 9728, true).unwrap();
+        // What runs the VM takes its own beside the RAM.
+        assert_eq!(short_host_note("mac", 8192, 4096, 14336, false), None);
+        let note = short_host_note("mac", 8192, 4096, 13312, false).unwrap();
+        let has = "mac takes 8 GB of RAM and up to 4 GB more as it runs, which leaves this host 1 GB free";
+        assert!(note.starts_with(has), "{note}");
+        let note = short_host_note("mac", 8192, 0, 9728, true).unwrap();
         let end = ": close programs, as its RAM can't change while it is suspended";
         assert!(note.ends_with(end), "{note}");
+    }
+
+    /// A start on Windows of a VM that may commit more than Windows has left says both, and what
+    /// helps; one with room enough says nothing.
+    #[test]
+    fn a_start_that_windows_may_have_no_memory_for_says_so() {
+        assert_eq!(commit_note("mac", 13312, 13312, false), None);
+        assert_eq!(
+            commit_note("mac", 13312, 9728, false).as_deref(),
+            Some(
+                "mac may take up to 13 GB of memory, and Windows has 9.5 GB left to give, its page \
+                 file included, so the VM may not start, or may run out of memory later: close \
+                 programs, or give the VM less with reims-ctl set mac --memory SIZE"
+            )
+        );
+        let note = commit_note("mac", 13312, 9728, true).unwrap();
+        assert!(note.ends_with("as its RAM can't change while it is suspended"));
     }
 
     /// This host says what it can give, and no more than its RAM.
@@ -6993,6 +7113,13 @@ mod tests {
              requested service."
         );
         assert_eq!(ram_refused(&commit, q35, windows), Some(RamRefused::Commit));
+        let beside = format!(
+            "{command}\nqemu-system-aarch64.exe: rootstock: Windows has no 1024 MiB of memory for the \
+             monitor beside the guest's: The paging file is too small for this operation to \
+             complete."
+        );
+        assert_eq!(ram_refused(&beside, arm, windows), Some(RamRefused::Beside));
+        assert_eq!(retry_after(Some(RamRefused::Beside), 1), Some(COMMIT_RETRY));
         // On Windows, QEMU says why it ended: an end with no error of its own is not taken for
         // the RAM's.
         assert_eq!(ram_refused(command, q35, windows), None);
@@ -7036,6 +7163,18 @@ mod tests {
             ),
             "{note}"
         );
+        // What Rootstock needs beside it counts too: room for the RAM alone is not enough.
+        let beside = |room| memory_note("mac", 8192, Some(room), RamRefused::Beside, false);
+        let note = beside(8704);
+        assert!(
+            note.starts_with(
+                "Windows did not give mac 8 GB of RAM and the 1 GB or more that Rootstock takes \
+                 beside it: QEMU commits all of a VM's RAM, and Rootstock's memory with it, as it \
+                 starts"
+            ) && note.contains("can commit 8.5 GB more now. Close programs"),
+            "{note}"
+        );
+        assert!(beside(9216).contains("enough for it"));
     }
 
     /// A start Windows refused the VM's RAM runs once more after a wait, as a user's start run
@@ -7121,6 +7260,24 @@ mod tests {
             m.contains("Only root") && m.contains("GROUP=\"kvm\""),
             "{m}"
         );
+        // A group that opens more than such devices, or has no name, is not one to join.
+        for name in ["kmem", "disk", "wheel", "961"] {
+            let m = udmabuf_message(&denied, Some((961, name.into())), false);
+            assert!(m.contains(&format!("its group, {name}, is not one")), "{m}");
+            assert!(
+                m.contains("GROUP=\"kvm\"") && !m.contains(&format!("-aG {name}")),
+                "{m}"
+            );
+            let m = render_node_message(Path::new("/dev/dri/renderD128"), 961, name, false);
+            assert!(m.contains(&format!("its group, {name}, is not one")), "{m}");
+            assert!(
+                m.contains("GROUP=\"render\"") && !m.contains(&format!("-aG {name}")),
+                "{m}"
+            );
+        }
+        let script = include_str!("../../../scripts/install-ctl.sh");
+        let groups = format!("device_groups='^({})$'\n", DEVICE_GROUPS.join("|"));
+        assert!(script.contains(&groups), "{groups}");
         let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert!(udmabuf_message(&missing, None, false).contains("modprobe udmabuf"));
         #[cfg(unix)]
@@ -7717,6 +7874,40 @@ mod tests {
             }
             assert!(script_failed(&saved, &CameUp::NotStarted));
         }
+    }
+
+    /// A suspended VM comes back on the engine it ran on, whatever a boot would take now: one of
+    /// TCG's on TCG. Where that can't run, the start ends with its reason, and the state stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_state_whose_engine_cannot_run_stays() {
+        let env = crate::testenv::Env::new("back-on-engine");
+        let vm = two_on_one_disk(&env).remove(0);
+        let left = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            crate::suspend::tests::leave_started_by(&vm, "exec \"${0%/*}/qemu\" \"$@\"", &args);
+            crate::suspend::open(&vm).unwrap()
+        };
+        let tcg = ["-accel", "tcg,thread=multi", "-cpu", "max"];
+        assert_eq!(left(&tcg).args()[..2], tcg[..2]);
+
+        let refusal = "echo 'qemu: -accel rootstock: there is no /dev/kvm' >&2; exit 1";
+        let saved = left(&["-c", refusal]);
+        let inv = Invocation {
+            program: saved.program(),
+            args: saved.args(),
+            env: vec![],
+            unset: vec![],
+            dirs: vec![],
+        };
+        let host = Host::current();
+        let ctx = crate::qemu::tests::ctx(host);
+        let (back, none) = (Runs::Back(&saved), StartExtras::default());
+        let e = run_qemu(&vm, host, &ctx, &inv, back, &none, &mut |_| {}).unwrap_err();
+        let said = crate::suspend::kept(&vm, &e);
+        assert!(said.contains("there is no /dev/kvm"), "{said}");
+        assert!(said.contains("--discard-suspended"), "{said}");
+        assert!(crate::suspend::saved(&vm));
     }
 
     /// VMs a and b in the list of VMs, both on one disk and one OpenCore image, each used in
@@ -9697,9 +9888,30 @@ mod tests {
         assert_eq!(on(crate::host::Arch::X86_64), Ok(()));
     }
 
+    /// A start ends before QEMU for an arm64 VM that has more CPUs than one boots with, where the
+    /// host has them to give.
+    #[test]
+    fn a_start_refuses_an_arm64_vm_with_too_many_cpus() {
+        let env = crate::testenv::Env::new("start-arm64-cpus");
+        let (mut vm, ..) = restored_vm(&env);
+        vm.config.cpus = 24;
+        let on = |cores| {
+            let cores = crate::create::HostCores {
+                performance: cores,
+                efficiency: 0,
+            };
+            crate::create::on_a_host_of(cores, cores.performance, 65536);
+            preflight(&vm, arm64_mac()).map_err(|e| e.to_string())
+        };
+        assert_eq!(on(16), Ok(()));
+        let e = on(32).unwrap_err();
+        assert!(e.contains("reims-ctl set t --cpus 16"), "{e}");
+    }
+
     /// An arm64 VM whose first boot made its Data volume and reset, which an older reims-ctl
     /// left for its finish by hand (its QEMU stopped in Ambrosia, then stopped), is
-    /// finished by its next start before QEMU runs: the restore's copies go, the start says so,
+    /// finished by its next start before QEMU runs: the restore's copies go, and what that boot's
+    /// kernel wrote to its console, the start says so,
     /// and it goes on to start the VM, here as far as Ambrosia's image, which the tests do not
     /// download.
     #[test]
@@ -9708,11 +9920,14 @@ mod tests {
         let env = crate::testenv::Env::new("first-boot-older");
         let (vm, t, n) = restored_vm(&env);
         testkit::boot_by_eacs(&vm.dir, &t, &n);
+        std::fs::create_dir_all(vm.logs_dir()).unwrap();
+        std::fs::write(vm.serial_log(), "that boot's console").unwrap();
         let mut said = Vec::new();
         let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
             said.push(s.to_string())
         })
         .unwrap_err();
+        assert!(!vm.serial_log().exists());
         assert_eq!(
             said,
             [

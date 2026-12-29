@@ -5,10 +5,11 @@
 //!
 //! What it keeps, in the VM's directory:
 //! - `suspended/`: QEMU's migration stream, packed ([`packed`]), in `state`, and its record,
-//!   `suspended.toml`, with the command the VM ran on. The state holds all the guest's memory,
-//!   open documents and keys among it: the directory is the user's alone (0700) and so is the
-//!   file (0600), from before its first byte, no log or report takes either, and both go once
-//!   the VM is back.
+//!   `suspended.toml`, with the command the VM ran on. Where QEMU can, it gives the guest's memory
+//!   over channels beside that stream, each packed in a file of its own, `state-1` and on
+//!   ([`channels`]). The state holds all the guest's memory, open documents and keys among it: the
+//!   directory is the user's alone (0700) and so are the files (0600), from before their first byte,
+//!   no log or report takes any, and all go once the VM is back.
 //! - `suspended-qemu/`: the QEMU the VM ran on, its build's whole directory (hard links where the
 //!   file system makes them, else copies), its device's option ROM, and an arm64 VM's firmware and
 //!   that firmware's configuration. Another build of the library refuses the state, so an update of
@@ -43,7 +44,7 @@
 //! lock only once the VM is off or runs on, so whoever waits for it can say which.
 
 use crate::host::{Host, Profile};
-use crate::qmp::Qmp;
+use crate::qmp::{Qmp, Unanswered};
 use crate::record::private_file;
 use crate::reims_util::size;
 use crate::runtime;
@@ -56,6 +57,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -73,12 +75,17 @@ const QEMU: &str = "suspended-qemu";
 const GIVE_UP: &str = "give-up";
 /// The file in the VM's directory a suspend under way holds a lock on ([`Lock`]).
 const LOCK: &str = "suspend.lock";
-/// QEMU's migration stream, packed ([`packed`]), in [`DIR`].
+/// QEMU's migration stream, packed ([`packed`]), in [`DIR`]; a channel's beside it is
+/// [`stream_file`]'s.
 const STATE: &str = "state";
 /// The record, in [`DIR`].
 const RECORD: &str = "suspended.toml";
-/// The version of the record a suspend writes, and the newest one a start reads.
-const RECORD_VERSION: u32 = 2;
+/// The version of the record a suspend writes whose state goes over channels, and the newest one a
+/// start reads.
+const RECORD_VERSION: u32 = 3;
+/// The version of a record whose [`STATE`] is the whole state, packed: what every suspend wrote before
+/// 2026-12-29, and one still does whose QEMU or host has no channels ([`channels`]).
+const RECORD_ONE_STREAM: u32 = 2;
 /// The version of a record whose [`STATE`] is QEMU's stream as it is, which QEMU reads itself: a
 /// suspend of reims-ctl before 2026-12-23 wrote it, and a start still brings its VM back.
 const RECORD_UNPACKED: u32 = 1;
@@ -127,6 +134,23 @@ const START_AGAIN: &str = "Shut macOS down in it once and start it again, then s
 /// writes or reads the GPU's memory, gigabytes of it on a slow disk.
 pub(crate) const QMP_WAIT: Duration = Duration::from_secs(900);
 
+/// How long QEMU has to answer a suspend outside the save itself, but for [`STOP_WAIT`]: it only
+/// looks something up there, or lets the guest go on. The device's own waits, for the GPU's work and
+/// the pipelines under way, are `migrate`'s, in the save. One that takes longer hangs, as where one of
+/// the VM's CPUs stops answering it, and [`QMP_WAIT`] at each step would keep the suspend for an hour.
+const STANDS_WAIT: Duration = Duration::from_secs(60);
+
+/// How long QEMU has to stop the VM for a save: it answers once the disks have ended the guest's
+/// writes and hold what the host kept of them in memory, which can be gigabytes, on a slow drive.
+const STOP_WAIT: Duration = Duration::from_secs(300);
+
+/// The graphics device's property that is true where its QEMU may save and load over several channels:
+/// one without it would wait for ever, as it loads, for a channel that ended early.
+const SNAPSHOT_CHANNELS: &str = "snapshot-channels";
+
+/// The most channels a state goes over. A thread of QEMU's and one of ours carry each.
+const MOST_CHANNELS: usize = 8;
+
 /// How often a save or a load asks QEMU how it stands.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -145,9 +169,13 @@ const PASSING: Duration = Duration::from_secs(10);
 /// The pause between two of its tries, while the guest runs on.
 const PASSING_LOOK: Duration = Duration::from_millis(500);
 
-/// What the device's refusals that pass by themselves say: an app's textures over a surface it is
-/// letting go of, and a library still being sent.
+/// What refusals that pass by themselves say: the device's, for an app's textures over a surface it
+/// is letting go of and a library still being sent, and [`TOO_LATE`]'s.
 const CAN_PASS: &str = "again in a moment";
+
+/// What QEMU says of a save of a VM on Rootstock where a virtual CPU did not stand still in time,
+/// before and after words of its own.
+const TOO_LATE: &str = "has not come to a stop";
 
 /// How long a suspend that a forced stop gave up waits to see the stop end QEMU: longer than the
 /// stop's own waits ([`runtime::stop`]).
@@ -165,7 +193,7 @@ const BESIDE_RAM_MIB: u64 = 2048;
 /// A suspended VM's record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Record {
-    /// [`RECORD_VERSION`], or [`RECORD_UNPACKED`].
+    /// [`RECORD_VERSION`], [`RECORD_ONE_STREAM`] or [`RECORD_UNPACKED`].
     version: u32,
     /// When it was suspended, in the host's local time.
     suspended: String,
@@ -184,6 +212,10 @@ struct Record {
     headless: bool,
     /// The length of [`STATE`].
     state_bytes: u64,
+    /// The length of each channel's file ([`stream_file`]), in their order; none where the whole state
+    /// is in [`STATE`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    channel_bytes: Vec<u64>,
     /// Whether reims-ctl itself changes [`Self::files`], as it takes or puts back a snapshot, which
     /// leaves the guest's data as it was: they are not held against what they were then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -192,7 +224,54 @@ struct Record {
     files: Vec<Stamp>,
 }
 
+/// The file in `dir` of stream `index` of a state: QEMU's first stream, then its channels'.
+fn stream_file(dir: &Path, index: usize) -> PathBuf {
+    match index {
+        0 => dir.join(STATE),
+        channel => dir.join(format!("{STATE}-{channel}")),
+    }
+}
+
+/// How many channels the QEMU at `q` gives its VM's memory over, beside its first stream: one a
+/// vCPU of the VM, whose CPUs stand idle for as long, and no more than this host has CPU threads.
+/// None where it can't, where that is one alone, or for an arm64 VM: no save of one over channels has
+/// been tried.
+fn channels(q: &mut Qmp, profile: Profile) -> usize {
+    if profile != Profile::Q35X86_64 || !q.display(SNAPSHOT_CHANNELS).is_ok_and(|can| can == true) {
+        return 0;
+    }
+    let cpus = q.execute("query-cpus-fast", None).unwrap_or_default();
+    let cpus = cpus.as_array().map_or(0, Vec::len);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    match cpus.min(threads) {
+        0 | 1 => 0,
+        many => many.min(MOST_CHANNELS),
+    }
+}
+
+/// Has QEMU, before a save or a load, use `channels` channels beside its first stream, or none.
+fn set_channels(q: &mut Qmp, channels: usize) -> Result<()> {
+    let on = json!([{ "capability": "multifd", "state": channels > 0 }]);
+    q.execute(
+        "migrate-set-capabilities",
+        Some(json!({ "capabilities": on })),
+    )?;
+    if channels > 0 {
+        let many = json!({ "multifd-channels": channels });
+        q.execute("migrate-set-parameters", Some(many))?;
+    }
+    Ok(())
+}
+
 impl Record {
+    /// Each stream's file in `dir`, and its length.
+    fn streams(&self, dir: &Path) -> Vec<(PathBuf, u64)> {
+        (std::iter::once(&self.state_bytes).chain(&self.channel_bytes))
+            .enumerate()
+            .map(|(i, bytes)| (stream_file(dir, i), *bytes))
+            .collect()
+    }
+
     /// Refuses a record whose command names a file that is not there: its QEMU could not start.
     fn names_what_is_there(&self) -> Result<()> {
         if !self.program.is_file() {
@@ -349,7 +428,7 @@ pub(crate) fn suspended_on(dir: &Path, files: &[PathBuf]) {
         changed_ns: 0,
     };
     let record = Record {
-        version: RECORD_VERSION,
+        version: RECORD_ONE_STREAM,
         suspended: String::new(),
         program: PathBuf::new(),
         script: None,
@@ -357,6 +436,7 @@ pub(crate) fn suspended_on(dir: &Path, files: &[PathBuf]) {
         tsc_frequency: 0,
         headless: true,
         state_bytes: 0,
+        channel_bytes: Vec::new(),
         changing: false,
         files: files.iter().map(stamp).collect(),
     };
@@ -714,7 +794,7 @@ fn stand(
     let held = crate::hold::of(vm, "suspending it")?;
     let under_way = Lock::new(vm)?;
 
-    let mut q = Qmp::connect(&vm.qmp_socket(), QMP_WAIT)?;
+    let mut q = Qmp::connect(&vm.qmp_socket(), STANDS_WAIT)?;
     if migrating(&mut q)? {
         bail!("{name} is being suspended already");
     }
@@ -738,8 +818,12 @@ fn stand(
     let runs_on_kept = runs_on(&steps::canonicalize(&vm.dir)?.join(QEMU), &exe, &args);
     let script = script_of(pid, &exe);
     let (program, args) = keep_qemu(&vm.dir, &exe, args)?;
+    let channels = channels(&mut q, vm.config.profile);
     let record = Record {
-        version: RECORD_VERSION,
+        version: match channels {
+            0 => RECORD_ONE_STREAM,
+            _ => RECORD_VERSION,
+        },
         suspended: crate::os::now_stamp("%Y-%m-%d %H:%M:%S"),
         script: script.map(|s| program.with_file_name(s)),
         program,
@@ -747,6 +831,7 @@ fn stand(
         tsc_frequency,
         headless: runtime::started_headless(vm),
         state_bytes: 0,
+        channel_bytes: vec![0; channels],
         changing: false,
         files: Vec::new(),
     };
@@ -809,14 +894,16 @@ fn not_running(vm: &Vm, status: &str) -> String {
 /// an x86-64 VM is saved with KVM, and an arm64 one where QEMU emulates its CPU.
 fn unsaved_cpu(vm: &Vm, host: Host) -> Option<&'static str> {
     let profile = vm.config.profile;
-    match (profile, profile.accel(host)) {
-        (Profile::Q35X86_64, "kvm") | (Profile::VmappleArm64, "tcg") => None,
-        (Profile::Q35X86_64, _) => Some("runs without KVM, which a suspend needs"),
-        (Profile::VmappleArm64, _) => Some(
-            "runs on this computer's own arm64 CPU, and in this version an arm64 VM can be \
-             suspended only on an x86-64 computer, which emulates its CPU",
-        ),
+    if crate::engine::suspends(profile, host) {
+        return None;
     }
+    Some(match profile {
+        Profile::Q35X86_64 => "runs without KVM, which a suspend needs",
+        Profile::VmappleArm64 => {
+            "runs on this computer's own arm64 CPU, and in this version an arm64 VM can be \
+             suspended only on an x86-64 computer"
+        }
+    })
 }
 
 /// Refuses a VM this version does not suspend.
@@ -1127,12 +1214,19 @@ fn migrating(q: &mut Qmp) -> Result<bool> {
 }
 
 /// Why QEMU did not save or load the VM `name`, from `query-migrate`'s answer `s`: the graphics
-/// device's own words, without QEMU's before them, where it is the device that refused.
+/// device's own words, without QEMU's before them, where it is the device that refused, and what to
+/// do where a virtual CPU was too late ([`TOO_LATE`]). One that is only slow makes it at a second
+/// try, and one that hangs at none.
 fn reason(s: &serde_json::Value, name: &str) -> String {
-    device_s(
-        s["error-desc"].as_str().unwrap_or("QEMU gave no reason"),
-        name,
-    )
+    let said = s["error-desc"].as_str().unwrap_or("QEMU gave no reason");
+    if said.contains(TOO_LATE) {
+        return format!(
+            "one of its processors did not stop in time, as can happen while this computer is \
+             short of memory. Suspend {name} again in a moment; if that keeps failing, shut macOS \
+             down in it and start it again"
+        );
+    }
+    device_s(said, name)
 }
 
 /// `said`, or what the graphics device said in it, of the VM `name`.
@@ -1208,12 +1302,22 @@ fn save(
     // A shutdown of the computer waits for the save for a minute or two at most, then kills it.
     progress(SAVING);
     let part = vm.dir.join(PART);
+    let channels = !record.channel_bytes.is_empty();
     // Where `stop`'s answer is lost, the guest can stand still all the same.
-    let saved = (q.execute("stop", None))
-        .and_then(|_| save_stopped(q, vm, &part, record, progress, cancel));
+    let saved = (q.answers_within(STOP_WAIT))
+        .and_then(|()| q.execute("stop", None))
+        .and_then(|_| q.answers_within(QMP_WAIT))
+        .and_then(|()| save_stopped(q, vm, &part, record, progress, cancel));
+    // A QEMU that runs on may be suspended by an older reims-ctl, which listens for one stream alone.
+    if channels {
+        let _ = q.answers_within(STANDS_WAIT);
+        let _ = set_channels(q, 0);
+        let _ = q.answers_within(QMP_WAIT);
+    }
     let Err(why) = saved else {
         return Ok(());
     };
+    let _ = q.answers_within(STANDS_WAIT);
     let given_up = part.join(GIVE_UP).exists();
     let _ = steps::remove_dir_all(&part);
     if given_up {
@@ -1272,8 +1376,11 @@ fn save_stopped(
     let name = vm.name();
     crate::os::create_private_dir(part)
         .with_context(|| format!("create {}", crate::paths::tilde(part)))?;
-    let state = part.join(STATE);
-    let packing = Packing::start(vm, &state)?;
+    let channels = record.channel_bytes.len();
+    let packing = Packing::start(vm, part, channels)?;
+    if channels > 0 {
+        set_channels(q, channels)?;
+    }
     // QEMU's own limit on a migration, 128 MiB/s, is for a network others use.
     q.execute(
         "migrate-set-parameters",
@@ -1289,9 +1396,7 @@ fn save_stopped(
             // Where the file took no more, as on a full disk, or the state could not be packed, QEMU
             // tells only of a closed socket.
             "failed" => {
-                let ours =
-                    |e: &anyhow::Error| e.is::<packed::Unwritten>() || e.is::<packed::Unpacked>();
-                let why = packing.end().err().filter(ours);
+                let why = packing.end().err().filter(is_ours);
                 return Err(why.unwrap_or_else(|| anyhow!(reason(&s, name))));
             }
             "cancelled" => bail!("it was interrupted"),
@@ -1316,10 +1421,16 @@ fn save_stopped(
     progress("saving: writing it to the disk");
     // Windows writes a file out only through a handle that may write it, and renames no
     // directory while a file in it is open: each is closed again here.
-    record.state_bytes = steps::open_to_write(&state)
-        .and_then(|f| synced(&f).and_then(|()| f.metadata()))
-        .context("write the state to the disk")?
-        .len();
+    let written = |index: usize| -> Result<u64> {
+        let m = steps::open_to_write(stream_file(part, index))
+            .and_then(|f| synced(&f).and_then(|()| f.metadata()))
+            .context("write the state to the disk")?;
+        Ok(m.len())
+    };
+    record.state_bytes = written(0)?;
+    for (i, bytes) in record.channel_bytes.iter_mut().enumerate() {
+        *bytes = written(i + 1)?;
+    }
     let text = toml::to_string(&record)?;
     private_file(&part.join(RECORD)).and_then(|mut f| {
         std::io::Write::write_all(&mut f, text.as_bytes())?;
@@ -1330,37 +1441,41 @@ fn save_stopped(
     Ok(())
 }
 
-/// A state QEMU writes on the VM's socket ([`Vm::state_socket`]), packed into its file on a thread
-/// of its own. Dropped before its [`Packing::finish`], it ends where it stands.
+/// Whether `e` says that the state could not be packed or its file took no more, not that QEMU's end
+/// of a socket went.
+fn is_ours(e: &anyhow::Error) -> bool {
+    e.is::<packed::Unwritten>() || e.is::<packed::Unpacked>()
+}
+
+/// A state QEMU writes on the VM's socket ([`Vm::state_socket`]), over its first stream and each of
+/// its channels, each packed into its file on a thread of its own. Dropped before its
+/// [`Packing::finish`], it ends where it stands.
 struct Packing {
     socket: PathBuf,
-    /// What the file holds so far.
+    /// What the files hold so far.
     written: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
 impl Packing {
-    /// Listens for QEMU, and packs what it writes into `state`, a new file.
-    fn start(vm: &Vm, state: &Path) -> Result<Packing> {
-        let mut file = private_file(state)
-            .with_context(|| format!("create {}", crate::paths::tilde(state)))?;
+    /// Listens for QEMU, and packs what it writes into new files in `dir`: its first stream's, and one
+    /// for each of its `channels`.
+    fn start(vm: &Vm, dir: &Path, channels: usize) -> Result<Packing> {
+        let files = (0..=channels)
+            .map(|i| {
+                let at = stream_file(dir, i);
+                private_file(&at).with_context(|| format!("create {}", crate::paths::tilde(&at)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let socket = state_socket(vm)?;
         let listener = crate::os::UnixListener::bind(&socket)
             .with_context(|| format!("listen on {}", crate::paths::tilde(&socket)))?;
         let written = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (count, stopped, at) = (Arc::clone(&written), Arc::clone(&stop), socket.clone());
-        let thread = std::thread::spawn(move || {
-            // Windows' is this crate's own (os/windows/socket.rs), which the ban does not name.
-            #[cfg_attr(unix, expect(clippy::disallowed_methods, reason = "`stop` ends it"))]
-            let qemu = listener.incoming().next().context("no connection")?;
-            let _ = std::fs::remove_file(at);
-            let mut qemu = qemu.context("QEMU's connection")?;
-            crate::os::unless_closed(qemu.set_read_timeout(Some(packed::LOOK)))
-                .context("QEMU's connection")?;
-            packed::pack(&mut qemu, &mut file, &count, &stopped)
-        });
+        let thread =
+            std::thread::spawn(move || pack_streams(&listener, &at, files, &count, &stopped));
         Ok(Packing {
             socket,
             written,
@@ -1369,12 +1484,12 @@ impl Packing {
         })
     }
 
-    /// Waits until all QEMU wrote is in the file.
+    /// Waits until all QEMU wrote is in the files.
     fn finish(mut self) -> Result<()> {
         self.joined()
     }
 
-    /// Ends it where it stands: an error where the file took no more.
+    /// Ends it where it stands: an error where a file took no more.
     fn end(mut self) -> Result<()> {
         self.stop();
         self.joined()
@@ -1382,7 +1497,7 @@ impl Packing {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Where QEMU never connected, this ends the wait for it.
+        // Where QEMU did not connect all its streams, this ends the wait for them.
         let _ = crate::os::connect_within(&self.socket, QMP_WAIT);
     }
 
@@ -1403,40 +1518,151 @@ impl Drop for Packing {
     }
 }
 
-/// A packed state that a thread of its own unpacks into the VM's QEMU, until this drops.
+/// Takes a connection of QEMU's on `listener`, whose socket is at `at`, for each of `files`, in the
+/// order QEMU makes them, its first stream's first, and packs each into its file until all have
+/// ended, all on the same threads. A stream whose file takes no more closes its connection, at which
+/// QEMU ends its others.
+fn pack_streams(
+    listener: &crate::os::UnixListener,
+    at: &Path,
+    mut files: Vec<std::fs::File>,
+    written: &AtomicU64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    std::thread::scope(|s| {
+        let packers = Arc::new(packed::Packers::start(s, files.len()));
+        let mut packs = Vec::new();
+        let mut answer = Ok(());
+        for file in &mut files {
+            let mut qemu = match connected(listener) {
+                Ok(qemu) => qemu,
+                Err(e) => {
+                    answer = Err(e);
+                    break;
+                }
+            };
+            let packers = Arc::clone(&packers);
+            packs.push(s.spawn(move || packers.pack(&mut qemu, file, written, stop)));
+            // It may be this process's own connection, which ends the wait ([`Packing::stop`]).
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        // The streams' alone: the threads that pack end with the last of them.
+        drop(packers);
+        let _ = std::fs::remove_file(at);
+        for pack in packs {
+            let packed = pack
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("a thread that writes the state died")));
+            if let Err(e) = packed
+                && (answer.is_ok() || is_ours(&e))
+            {
+                answer = Err(e);
+            }
+        }
+        answer
+    })
+}
+
+/// QEMU's next connection on `listener`.
+fn connected(listener: &crate::os::UnixListener) -> Result<crate::os::UnixStream> {
+    // Windows' is this crate's own (os/windows/socket.rs), which the ban does not name.
+    #[cfg_attr(unix, expect(clippy::disallowed_methods, reason = "`stop` ends it"))]
+    let qemu = listener.incoming().next().context("no connection")?;
+    let qemu = qemu.context("QEMU's connection")?;
+    crate::os::unless_closed(qemu.set_read_timeout(Some(packed::LOOK)))
+        .context("QEMU's connection")?;
+    Ok(qemu)
+}
+
+/// A packed state whose streams, each on a thread of its own, are unpacked into the VM's QEMU, until
+/// this drops.
 struct Unpacking {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<(), packed::Broken>>>,
+    /// How many bytes QEMU has taken, of all streams.
+    given: Arc<AtomicU64>,
+    threads: Vec<JoinHandle<Result<(), packed::Broken>>>,
+}
+
+/// A connection to QEMU that counts what it takes in [`Unpacking::given`].
+struct Giving {
+    to: crate::os::UnixStream,
+    given: Arc<AtomicU64>,
+}
+
+impl std::io::Write for Giving {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        let taken = self.to.write(piece)?;
+        self.given.fetch_add(taken as u64, Ordering::SeqCst);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
 }
 
 impl Unpacking {
-    /// Unpacks `state` into the QEMU that listens on `vm`'s socket ([`Vm::state_socket`]).
-    fn start(vm: &Vm, state: &Path) -> Result<Unpacking> {
-        let file =
-            steps::open(state).with_context(|| format!("open {}", crate::paths::tilde(state)))?;
+    /// Unpacks the streams in `files` into the QEMU that listens on `vm`'s socket
+    /// ([`Vm::state_socket`]): its first, then each channel's. QEMU tells them apart by what they begin
+    /// with.
+    fn start(vm: &Vm, files: &[PathBuf]) -> Result<Unpacking> {
+        let open = |at: &PathBuf| {
+            steps::open(at).with_context(|| format!("open {}", crate::paths::tilde(at)))
+        };
+        let files = files.iter().map(open).collect::<Result<Vec<_>>>()?;
         let socket = vm.state_socket();
-        let qemu = crate::os::connect_within(&socket, QMP_WAIT);
+        // Dropped where one does not connect, it ends the others.
+        let mut unpacking = Unpacking {
+            stop: Arc::new(AtomicBool::new(false)),
+            given: Arc::new(AtomicU64::new(0)),
+            threads: Vec::new(),
+        };
+        let given = Arc::clone(&unpacking.given);
+        let connect = || -> Result<Giving> {
+            let to = crate::os::connect_within(&socket, QMP_WAIT).context("connect to QEMU")?;
+            crate::os::unless_closed(to.set_write_timeout(Some(packed::LOOK)))
+                .context("QEMU's connection")?;
+            let given = Arc::clone(&given);
+            Ok(Giving { to, given })
+        };
+        let all = || -> Result<()> {
+            for (index, file) in files.into_iter().enumerate() {
+                let mut qemu = connect()?;
+                let stopped = Arc::clone(&unpacking.stop);
+                // QEMU waits for each to begin before it takes the next.
+                let thread = std::thread::spawn(move || match index {
+                    0 => packed::unpack(&file, &mut qemu, &stopped),
+                    _ => packed::unpack_alone(&file, &mut qemu, &stopped),
+                });
+                unpacking.threads.push(thread);
+            }
+            Ok(())
+        };
+        let connected = all();
         let _ = std::fs::remove_file(&socket);
-        let mut qemu = qemu.context("connect to QEMU")?;
-        crate::os::unless_closed(qemu.set_write_timeout(Some(packed::LOOK)))
-            .context("QEMU's connection")?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || packed::unpack(&file, &mut qemu, &stopped));
-        Ok(Unpacking {
-            stop,
-            thread: Some(thread),
-        })
+        connected.map(|()| unpacking)
+    }
+
+    /// Whether QEMU has taken more of the state than `before`, which it sets to what it has.
+    fn goes_on(&self, before: &mut u64) -> bool {
+        let now = self.given.load(Ordering::SeqCst);
+        std::mem::replace(before, now) != now
     }
 
     /// What is wrong with the state, where that is why QEMU did not load it.
     fn fault(mut self) -> Option<packed::Broken> {
-        self.end().filter(|b| !matches!(b, packed::Broken::Left))
+        self.end()
     }
 
+    /// Ends every stream where it stands: what is wrong with the first that is not whole.
     fn end(&mut self) -> Option<packed::Broken> {
         self.stop.store(true, Ordering::SeqCst);
-        self.thread.take()?.join().ok()?.err()
+        let ended: Vec<_> = self.threads.drain(..).map(JoinHandle::join).collect();
+        (ended.into_iter().flatten())
+            .filter_map(Result::err)
+            .find(|b| !matches!(b, packed::Broken::Left))
     }
 }
 
@@ -1704,7 +1930,8 @@ fn option_value(arg: &str, key: &str) -> Option<(std::ops::Range<usize>, String)
 }
 
 /// The directory `from` and all it holds, at `to`: a file as a hard link where the file system
-/// makes one, else a copy.
+/// makes one, else a copy, and a relative symbolic link as one where it takes those, as FAT and
+/// exFAT do not, else what it leads to.
 fn link_tree(from: &Path, to: &Path) -> Result<()> {
     steps::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -1716,20 +1943,32 @@ fn link_tree(from: &Path, to: &Path) -> Result<()> {
             // Its own relative links hold in the copy; another is followed.
             let target = std::fs::read_link(&src)?;
             #[cfg(unix)]
-            if target.is_relative() {
-                std::os::unix::fs::symlink(&target, &dst)?;
+            if target.is_relative() && steps::symlink(&target, &dst).is_ok() {
                 continue;
             }
-            crate::copy::file(&src.with_file_name(target), &dst, &mut |_| {})?;
-        } else if steps::hard_link(&src, &dst).is_err() {
-            crate::copy::file(&src, &dst, &mut |_| {})?;
-            // As the link would have it, which tells the build from another ([`same_build`]).
-            if let Ok(changed) = e.metadata().and_then(|m| m.modified())
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&dst)
-            {
-                let _ = f.set_modified(changed);
+            let target = src.with_file_name(target);
+            if !target.is_dir() {
+                copy_as_changed(&target, &dst)?;
+            } else if steps::canonicalize(from)?.starts_with(steps::canonicalize(&target)?) {
+                bail!("{} leads to a folder it is in", crate::paths::tilde(&src));
+            } else {
+                link_tree(&target, &dst)?;
             }
+        } else if steps::hard_link(&src, &dst).is_err() {
+            copy_as_changed(&src, &dst)?;
         }
+    }
+    Ok(())
+}
+
+/// Copies the file `src` to `dst`, last changed when `src` was, as a hard link would have it, which
+/// tells the build from another ([`same_build`]).
+fn copy_as_changed(src: &Path, dst: &Path) -> Result<()> {
+    crate::copy::file(src, dst, &mut |_| {})?;
+    if let Ok(changed) = std::fs::metadata(src).and_then(|m| m.modified())
+        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(dst)
+    {
+        let _ = f.set_modified(changed);
     }
     Ok(())
 }
@@ -1770,17 +2009,17 @@ pub fn open(vm: &Vm) -> Result<Saved> {
     let checked = || -> Result<Saved> {
         let record = read(vm)?;
         let dir = vm.dir.join(DIR);
-        let state = dir.join(STATE);
-        let now = Stamp::of(&state)?.bytes;
-        if now != record.state_bytes {
-            bail!(
-                "{} has {now} bytes, not the {} it was saved with",
-                crate::paths::tilde(&state),
-                record.state_bytes
-            );
-        }
-        if record.version != RECORD_UNPACKED {
-            packed::check(&state)?;
+        for (stream, bytes) in record.streams(&dir) {
+            let now = Stamp::of(&stream)?.bytes;
+            if now != bytes {
+                bail!(
+                    "{} has {now} bytes, not the {bytes} it was saved with",
+                    crate::paths::tilde(&stream)
+                );
+            }
+            if record.version != RECORD_UNPACKED {
+                packed::check(&stream)?;
+            }
         }
         for was in &record.files {
             if !record.changing && Stamp::of(&was.path)? != *was {
@@ -1842,8 +2081,11 @@ pub fn keep_in(vm: &Vm, to: &Path) -> Result<()> {
 
 /// The space the state kept in `from` takes ([`keep_in`]).
 pub fn kept_bytes(from: &Path) -> u64 {
-    let state = steps::metadata(from.join(DIR).join(STATE));
-    state.map(|m| crate::os::allocated(&m)).unwrap_or(0)
+    let dir = from.join(DIR);
+    (0..)
+        .map_while(|i| steps::metadata(stream_file(&dir, i)).ok())
+        .map(|m| crate::os::allocated(&m))
+        .sum()
 }
 
 /// Why the state kept in `from` can't be `vm`'s again; `None` where it can. It names the VM's
@@ -2002,7 +2244,7 @@ impl Saved {
             None | Some("none") => self.load_on(q, vm, &[])?,
             // It waits for a packed state on its socket, or that reims-ctl went as it connected.
             Some("setup") if self.record.version != RECORD_UNPACKED => {
-                match Unpacking::start(vm, &self.dir.join(STATE)) {
+                match Unpacking::start(vm, &self.packed()) {
                     Ok(unpacking) => self.run_loaded(q, vm, &[], Some(unpacking))?,
                     Err(nobody) => {
                         std::thread::sleep(CONNECTED_WAIT);
@@ -2023,8 +2265,15 @@ impl Saved {
     /// Once the guest runs on.
     fn back(&self, vm: &Vm, q: &mut Qmp) {
         crate::usb::put_back(vm, q);
+        crate::bridge::back_on_the_network(&self.record.args, q);
         // The guest has every byte of it; what does not go now goes at the next start.
         let _ = steps::remove_dir_all(vm.dir.join(USED));
+    }
+
+    /// The files of the state's streams.
+    fn packed(&self) -> Vec<PathBuf> {
+        let streams = self.record.streams(&self.dir).into_iter();
+        streams.map(|(at, _)| at).collect()
     }
 
     fn load_on(&self, q: &mut Qmp, vm: &Vm, cancel: &[&AtomicBool]) -> Result<()> {
@@ -2036,11 +2285,17 @@ impl Saved {
         } else {
             file_uri(&state)?
         };
+        let channels = self.record.channel_bytes.len();
+        if channels > 0 {
+            set_channels(q, channels)?;
+        }
         q.execute(
             "migrate-incoming",
             Some(json!({ "uri": uri, "exit-on-error": false })),
         )?;
-        let unpacking = packed.then(|| Unpacking::start(vm, &state)).transpose()?;
+        let unpacking = packed
+            .then(|| Unpacking::start(vm, &self.packed()))
+            .transpose()?;
         self.run_loaded(q, vm, cancel, unpacking)
     }
 
@@ -2051,15 +2306,61 @@ impl Saved {
         q: &mut Qmp,
         vm: &Vm,
         cancel: &[&AtomicBool],
+        unpacking: Option<Unpacking>,
+    ) -> Result<()> {
+        // QEMU answers nothing while it waits for its channels, which can be until the whole state is
+        // read. So `cancel` ends the streams, which ends that wait.
+        let stop = unpacking.as_ref().map(|u| Arc::clone(&u.stop));
+        std::thread::scope(|s| {
+            let (over, ended) = std::sync::mpsc::channel::<()>();
+            if let Some(stop) = stop {
+                s.spawn(move || {
+                    while ended.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+                        if cancel.iter().any(|c| c.load(Ordering::SeqCst)) {
+                            stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                });
+            }
+            let loaded = Self::wait_loaded(q, vm, cancel, unpacking);
+            drop(over);
+            loaded
+        })?;
+        if !self.record.channel_bytes.is_empty() {
+            // As after a save.
+            let _ = set_channels(q, 0);
+        }
+        run_from(&self.dir, vm, q)
+    }
+
+    /// Waits until QEMU has the whole state: an error where it has not, or `cancel` came first.
+    fn wait_loaded(
+        q: &mut Qmp,
+        vm: &Vm,
+        cancel: &[&AtomicBool],
         mut unpacking: Option<Unpacking>,
     ) -> Result<()> {
+        let interrupted = || cancel.iter().any(|c| c.load(Ordering::SeqCst));
+        let mut given = 0;
         loop {
-            if cancel.iter().any(|c| c.load(Ordering::SeqCst)) {
+            if interrupted() {
                 bail!("it was interrupted");
             }
-            let s = q.execute("query-migrate", None)?;
+            let s = match q.execute("query-migrate", None) {
+                // It may answer nothing until its channels have ended ([`Self::run_loaded`]), however
+                // long a large state on a slow disk takes: it hangs only where it takes no more.
+                Err(e)
+                    if e.is::<Unanswered>()
+                        && unpacking.as_ref().is_some_and(|u| u.goes_on(&mut given)) =>
+                {
+                    continue;
+                }
+                s => s?,
+            };
             match s["status"].as_str().unwrap_or("none") {
                 "completed" => break,
+                "failed" | "cancelled" if interrupted() => bail!("it was interrupted"),
                 // Of a state that broke off, as one found damaged does, QEMU tells only that.
                 "failed" | "cancelled" => match unpacking.take().and_then(Unpacking::fault) {
                     Some(fault) => return Err(fault.into()),
@@ -2068,10 +2369,10 @@ impl Saved {
                 _ => std::thread::sleep(LOOK),
             }
         }
-        // QEMU has all of it, so what gave it that ends. It holds the state's file open, and Windows
+        // QEMU has all of it, so what gave it that ends. It holds the state's files open, and Windows
         // renames no directory while a file in it is open.
         drop(unpacking.take());
-        run_from(&self.dir, vm, q)
+        Ok(())
     }
 }
 

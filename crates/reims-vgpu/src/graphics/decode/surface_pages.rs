@@ -255,7 +255,9 @@
 //! meanwhile, where a Mac keeps the write. The bytes may be none of the buffer's, as the block is
 //! whole pages: what its process keeps before the buffer in its first page is among them. A
 //! surface's pages have a hold for this (`surface_cache::shapes`, "The hold"), as a CPU writes them
-//! under IOSurface's lock; memory of a process's own is written with no lock to wait on.
+//! under IOSurface's lock; memory of a process's own is written with no lock to wait on. A vCPU's
+//! stores are lost so, as a host thread's are (**measured**, `ApiPlatform::imports_write_pages` in
+//! `platform::rt`), in a program that does little else. No app was seen to lose one.
 //!
 //! **Read-only pages blocks** (`RGFX_SURFACE_PAGES_READ_ONLY`). A block of pages its process maps
 //! read-only takes only buffers whose GPU writes are dropped ([`READ_ONLY_OPTION`]), which the
@@ -535,11 +537,11 @@ const VIEWS_TARGET: &str = "reims_vgpu::graphics::surface_pages";
 const LATE_LATELY: usize = 512;
 
 /// The code of a host's view of a surface's memory for a video device that pins its pages
-/// (`ViewMemory`'s `host_view`, for a CUDA registration) whose pages lie in a view mapped through
-/// dma-bufs and whose map from their files the views' budget had no room for, after a fold of the
-/// views no import holds (`reims_vgpu_vulkan::os::map_for_pointer`): the device's registration of
-/// it is refused, and its pictures copied by the CPU. No view's room is made for it (the module
-/// doc, "Room"). Counted per view asked, its KiB as [`UNFOLD_SHORT_KIB`].
+/// (`ViewMemory`'s `pinnable_view`, for a CUDA registration) whose pages lie in a view mapped
+/// through dma-bufs and whose map from their files the views' budget had no room for, after a fold
+/// of the views no import holds (`reims_vgpu_vulkan::os::map_for_pointer`): the device's
+/// registration of it is refused, and its pictures copied by the CPU. No view's room is made for
+/// it (the module doc, "Room"). Counted per view asked, its KiB as [`UNFOLD_SHORT_KIB`].
 #[cfg(target_os = "linux")]
 pub(crate) const UNFOLD_SHORT: &str = "views-host-view-unfold-short";
 
@@ -767,6 +769,10 @@ pub(crate) struct SurfaceView<P: Platform> {
     length: u64,
     /// The view's life, which ends as it goes ([`Self::memory`]).
     life: MemoryLife,
+    /// Private blocks still in the views table with this import known. The
+    /// views lock serialises changes. Neither cached buffers nor a release
+    /// held until the GPU is done count as a live block here.
+    known_blocks: AtomicU64,
 }
 
 /// Where the host has a view's pages ([`SurfaceView`]).
@@ -852,41 +858,47 @@ impl<P: Platform> DeviceMemory for ViewMemory<P> {
     }
 
     /// The whole mapping, the surface's first byte its first, held mapped by the view's mapping
-    /// hold, which outlives the view while the caller keeps it. On Linux its pages are mapped from
-    /// their files first, for the device that registers it, which pins a pointer's pages
-    /// (`reims_vgpu_vulkan::os::map_for_pointer`): a view one dma-buf holds is mapped through it
-    /// on a GPU whose imports need files. They are held so while the caller keeps the answer
-    /// (`reims_vgpu_vulkan::os::hold_mappings`), from before they are mapped so: no fold of the
-    /// views maps them through a dma-buf again, between the mapping and the registration, which a
-    /// `VM_PFNMAP` mapping fails, or under a live registration, which is undone by its pointer.
+    /// hold, which outlives the view while the caller keeps it. Its pages stay mapped as they are,
+    /// through a dma-buf too, as the CPU reaches them either way.
     fn host_view(&self) -> Result<HostView, SurfaceError> {
         let first = NonNull::new(self.base.as_ptr::<u8>())
             .ok_or_else(|| SurfaceError::Unreachable("a view at no address".to_owned()))?;
-        #[cfg(target_os = "linux")]
-        let held = reims_vgpu_vulkan::os::hold_mappings(first, self.length.to_u64());
-        // Past the views' budget the pages stay where they are, and the registration is refused
-        // as it is there, counted ([`UNFOLD_SHORT`]).
-        #[cfg(target_os = "linux")]
-        {
-            let length = self.length.to_u64();
-            if !reims_vgpu_vulkan::os::map_for_pointer(first, length) {
-                reims_vgpu_vulkan::answer::count_kind(UNFOLD_SHORT);
-                reims_vgpu_vulkan::answer::count_measure_by(
-                    UNFOLD_SHORT_KIB,
-                    length.div_ceil(1024),
-                );
-            }
-        }
-        #[cfg(target_os = "linux")]
-        let hold: Box<dyn Send + Sync> = Box::new((Arc::clone(&self.held), held));
-        #[cfg(not(target_os = "linux"))]
-        let hold: Box<dyn Send + Sync> = Box::new(Arc::clone(&self.held));
         Ok(HostView {
             first,
             size: self.length,
             offset: 0,
-            hold,
+            hold: Box::new(Arc::clone(&self.held)),
         })
+    }
+
+    /// The host view, its pages mapped from their files first, for the device that registers it,
+    /// which pins a pointer's pages (`reims_vgpu_vulkan::os::map_for_pointer`): a view one dma-buf
+    /// holds is mapped through it on a GPU whose imports need files. They are held so while the
+    /// caller keeps the answer (`reims_vgpu_vulkan::os::hold_mappings`), from before they are
+    /// mapped so: no fold of the views maps them through a dma-buf again, between the mapping and
+    /// the registration, which a `VM_PFNMAP` mapping fails, or under a live registration, which is
+    /// undone by its pointer.
+    #[cfg(target_os = "linux")]
+    fn pinnable_view(&self) -> Result<HostView, SurfaceError> {
+        let view = self.host_view()?;
+        let length = self.length.to_u64();
+        let held = reims_vgpu_vulkan::os::hold_mappings(view.first, length);
+        // Past the views' budget the pages stay where they are, and the registration is refused
+        // as it is there, counted ([`UNFOLD_SHORT`]).
+        if !reims_vgpu_vulkan::os::map_for_pointer(view.first, length) {
+            reims_vgpu_vulkan::answer::count_kind(UNFOLD_SHORT);
+            reims_vgpu_vulkan::answer::count_measure_by(UNFOLD_SHORT_KIB, length.div_ceil(1024));
+        }
+        Ok(HostView {
+            hold: Box::new((view.hold, held)),
+            ..view
+        })
+    }
+
+    /// The host view: no view is mapped through a dma-buf here.
+    #[cfg(not(target_os = "linux"))]
+    fn pinnable_view(&self) -> Result<HostView, SurfaceError> {
+        self.host_view()
     }
 }
 
@@ -916,6 +928,7 @@ impl<P: Platform> SurfaceView<P> {
             },
             length,
             life: MemoryLife::new(),
+            known_blocks: AtomicU64::new(0),
         }
     }
 
@@ -930,6 +943,7 @@ impl<P: Platform> SurfaceView<P> {
             },
             length,
             life: MemoryLife::new(),
+            known_blocks: AtomicU64::new(0),
         }
     }
 
@@ -1281,6 +1295,29 @@ pub(crate) struct Private<P: Platform> {
     /// What switches that known import between known and not ([`KnownSwitch`]), forgotten for
     /// now at the block's release where no other block holds the view.
     switch: Option<KnownSwitch>,
+}
+
+impl<P: Platform> Private<P> {
+    /// Attaches the first view of this registration under the views lock.
+    fn attach(&mut self, view: &Arc<SurfaceView<P>>, import: Option<P::Buffer>, known: bool) {
+        debug_assert!(self.view.is_none());
+        if known {
+            view.known_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        self.view = Some((Arc::clone(view), import));
+        self.known = known;
+    }
+
+    /// Leaves the views table. External references may keep the actual
+    /// buffer alive well past the last block that knows its address.
+    fn leave(&self) {
+        if self.known
+            && let Some((view, _)) = &self.view
+        {
+            let old = view.known_blocks.fetch_sub(1, Ordering::Relaxed);
+            debug_assert_ne!(old, 0);
+        }
+    }
 }
 
 /// The GPU address the host gave a pages block's view (`IMPORT_ADDRESSES`), held in the views'
@@ -1735,7 +1772,7 @@ impl<P: Platform> SurfaceViews<P> {
             return None;
         }
         let old = (
-            v.private.remove(&pages.block_offset),
+            v.remove_private(pages.block_offset),
             v.by_runs.remove(&pages.block_offset),
         );
         let named = v
@@ -1755,7 +1792,7 @@ impl<P: Platform> SurfaceViews<P> {
             if v.resets() != settle.resets {
                 return false;
             }
-            (v.private.remove(&block), v.by_runs.remove(&block))
+            (v.remove_private(block), v.by_runs.remove(&block))
         };
         drop(old);
         true
@@ -1782,7 +1819,7 @@ impl<P: Platform> SurfaceViews<P> {
         }
         let old = (
             v.by_runs.remove(&pages.block_offset),
-            v.private.remove(&pages.block_offset),
+            v.remove_private(pages.block_offset),
         );
         let mut copied = None;
         let checked = match v.checked_runs(platform, pages, runs) {
@@ -2370,8 +2407,7 @@ impl<P: Platform> SurfaceViews<P> {
             return None;
         };
         let imported = import.is_some();
-        p.view = Some((Arc::clone(&view), import));
-        p.known = imported && imports.is_some();
+        p.attach(&view, import, imported && imports.is_some());
         p.switch = switch;
         v.counts.private += 1;
         Some(view)
@@ -2436,8 +2472,7 @@ impl<P: Platform> SurfaceViews<P> {
         let mut context = None;
         match self.private.get_mut(&block) {
             Some(p) => {
-                p.view = Some((Arc::clone(&view), import));
-                p.known = known;
+                p.attach(&view, import, known);
                 p.switch = switch;
                 context = Some(p.context);
             }
@@ -2525,8 +2560,7 @@ impl<P: Platform> SurfaceViews<P> {
             return None;
         };
         let known = imports.is_some();
-        p.view = Some((Arc::clone(&view), Some(import.clone_ref())));
-        p.known = known;
+        p.attach(&view, Some(import.clone_ref()), known);
         p.switch = switch.clone();
         v.counts.private_reused += 1;
         let left = v.imported_again(&view, import, (known, switch));
@@ -2921,13 +2955,21 @@ impl<P: Platform> SurfaceViews<P> {
         (left == 0).then_some(pages)
     }
 
+    /// Takes a private block out, accounting for replacements as well as
+    /// explicit releases. No GPU reference or mapping is released here.
+    fn remove_private(&mut self, offset: u64) -> Option<Private<P>> {
+        let p = self.private.remove(&offset)?;
+        p.leave();
+        Some(p)
+    }
+
     /// The block at `offset` went (its `BLOCK_RELEASE`): its view goes once the buffers over it
     /// and the cache have let it go, a pages block's view of at most [`CACHED_BYTES`] into the
     /// cache where it is not there already (the module doc), its bounds kept as at a view's
     /// making ([`Self::cache_view`]); what the block held of its view, and what left the cache,
     /// is returned, for the caller to let go of with no lock held.
     pub(crate) fn released(&mut self, offset: u64) -> Option<Released<P>> {
-        let mut private = self.private.remove(&offset);
+        let mut private = self.remove_private(offset);
         let by_runs = self.by_runs.remove(&offset);
         let mut evicted = Vec::new();
         let mut read_once = None;
@@ -2999,7 +3041,7 @@ impl<P: Platform> SurfaceViews<P> {
             .map(|(&at, _)| at)
             .collect();
         let gone: Vec<Private<P>> = (blocks.iter())
-            .filter_map(|at| self.private.remove(at))
+            .filter_map(|at| self.remove_private(*at))
             .collect();
         // A view one of them took from the cache stays there: its import forgotten for now, as at
         // a release, and dropped there where it was read once. The block still holds the import,
@@ -3029,8 +3071,22 @@ impl<P: Platform> SurfaceViews<P> {
 
     /// Whether a live pages block that knows its view's import holds `view`.
     fn held_known(&self, view: &Arc<SurfaceView<P>>) -> bool {
-        (self.private.values())
-            .any(|p| p.known && (p.view.as_ref()).is_some_and(|(held, _)| Arc::ptr_eq(held, view)))
+        let blocks = view.known_blocks.load(Ordering::Relaxed);
+        #[cfg(test)]
+        assert_eq!(
+            blocks,
+            self.private
+                .values()
+                .filter(|p| {
+                    p.known
+                        && p.view
+                            .as_ref()
+                            .is_some_and(|(held, _)| Arc::ptr_eq(held, view))
+                })
+                .count()
+                .to_u64()
+        );
+        blocks != 0
     }
 
     /// The import of `view`, taken out of the cache, where it was read once and no live pages
@@ -3082,6 +3138,9 @@ impl<P: Platform> SurfaceViews<P> {
         // makes nothing, whichever thread read the count.
         self.resets.fetch_add(1, Ordering::Release);
         let private = std::mem::take(&mut self.private);
+        for p in private.values() {
+            p.leave();
+        }
         let cache = self.cache.take();
         self.by_runs.clear();
         let all = (private, cache);
@@ -3970,7 +4029,7 @@ pub(super) mod saved;
 pub(crate) mod whys;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::graphics) mod tests {
     use reims_vgpu_graphics::region::Region;
     use reims_vgpu_graphics::wire::{
         RGFX_CMD_BUFFER_OVER_HOST_MEMORY, RGFX_CMD_BUFFER_OVER_PAGES,
@@ -5349,29 +5408,123 @@ pub(super) mod tests {
         );
     }
 
-    /// A view's host view, which a device that pins a pointer's pages registers (CUDA's
+    /// A view's pinnable view, which a device that pins a pointer's pages registers (CUDA's
     /// registration of a guest buffer), holds the view's pages as they are mapped while it lives
     /// (`reims_vgpu_vulkan::os::hold_mappings`), so no fold of the views maps them through a
-    /// dma-buf under the registration, and lets go of them as it goes
+    /// dma-buf under the registration, and lets go of them as it goes. Its host view, for the
+    /// CPU, shows the same pages and leaves them as they are mapped
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_view_s_host_view_holds_its_pages_as_mapped_while_it_lives() {
+    fn a_view_s_pinnable_view_holds_its_pages_as_mapped_while_it_lives() {
         let mut r = rig(64);
         let page = r.page;
         assert_eq!(r.app_pages(BLOCK, &[(1, 1)], page), RGFX_STATUS_OK);
         let view = r.private_view(BLOCK);
         let memory = view.memory().expect("a view's memory");
-        let host = memory.host_view().expect("the view's host view");
-        let (first, size) = (host.first, host.size.to_u64());
+        let pinnable = memory.pinnable_view().expect("the view's pinnable view");
+        let (first, size) = (pinnable.first, pinnable.size.to_u64());
         assert!(
             reims_vgpu_vulkan::os::mappings_held(first, size),
-            "the host view holds its pages"
+            "the pinnable view holds its pages"
         );
-        drop(host);
+        drop(pinnable);
+        let host = memory.host_view().expect("the view's host view");
+        assert_eq!((host.first, host.size.to_u64()), (first, size));
         assert!(
             !reims_vgpu_vulkan::os::mappings_held(first, size),
-            "let go of with the host view"
+            "let go of with the pinnable view, and not held by the host view"
         );
+    }
+
+    /// A view of `pages` pages of memory of the library's, the last first, each a run of its own,
+    /// as a surface's lie in a guest's RAM: mapped by `platform`, through dma-bufs where it maps a
+    /// guest's so
+    #[cfg(target_os = "linux")]
+    pub(in crate::graphics) fn scattered_view(
+        platform: &Arc<reims_vgpu_vulkan::RtPlatform>,
+        pages: u64,
+    ) -> Arc<SurfaceView<reims_vgpu_vulkan::RtPlatform>> {
+        use crate::platform::ApiPlatform as _;
+        const FIRST: u64 = 0x10_0000;
+        let page = platform.vm().page_size();
+        let ram = (platform.graphics_region((pages * page).to_usize(), 0)).expect("a memfd");
+        let mut ranges = MemoryMapDescriptor::new();
+        ranges.add_range(GuestPhysicalRange {
+            physical_address: FIRST,
+            physical_length: pages * page,
+            host_address: HostPtr::from_ptr(ram.base()),
+        });
+        let memory = MemoryMap::new(Arc::clone(platform), &ranges).expect("a map of it");
+        let clock = Arc::clone(platform);
+        let let_go = ViewsLetGo::bounded(
+            MOST_WAITING,
+            MOST_BYTES,
+            Arc::new(move || clock.clock().now_mono()),
+        );
+        let runs: Vec<_> = ((0..pages).rev())
+            .map(|n| (FIRST + n * page, page))
+            .collect();
+        map_view(
+            &memory,
+            Arc::new(ram),
+            Arc::new(let_go),
+            &runs,
+            pages * page,
+        )
+        .expect("a view")
+    }
+
+    /// How many of the kernel's mappings the `size` bytes from `first` take
+    #[cfg(target_os = "linux")]
+    pub(in crate::graphics) fn kernel_mappings(first: NonNull<u8>, size: usize) -> usize {
+        let first = first.as_ptr().addr();
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("the mappings");
+        let starts = maps.lines().filter_map(|line| line.split_once('-'));
+        starts
+            .filter_map(|(start, _)| usize::from_str_radix(start, 16).ok())
+            .filter(|start| (first..first + size).contains(start))
+            .count()
+    }
+
+    /// A view of pages that lie apart, mapped through one dma-buf, stays so under its host view,
+    /// whose bytes are the pages', and is mapped from its file, a mapping a page, only for a
+    /// pinnable view, which nothing could pin otherwise
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_view_through_a_dma_buf_is_mapped_from_its_files_for_a_pin_alone() {
+        const PAGES: usize = 64;
+        let platform = crate::rt_test_end::platform();
+        let view = scattered_view(&platform, PAGES.to_u64());
+        let memory = view.memory().expect("a view's memory");
+        let host = memory.host_view().expect("the host view");
+        let mappings = || kernel_mappings(host.first, host.size);
+        let page = host.size / PAGES;
+        for n in 0..PAGES {
+            // SAFETY: a page of the view, which `host.hold` keeps mapped and nothing else reaches.
+            unsafe {
+                host.first
+                    .add(n * page)
+                    .write(u8::try_from(n).expect("a byte"))
+            };
+        }
+        if mappings() == PAGES {
+            eprintln!("views are mapped from their files here: the dma-bufs' side unchecked");
+            return;
+        }
+        assert_eq!(mappings(), 1, "one dma-buf's mapping");
+        drop(memory.host_view().expect("another host view"));
+        assert_eq!(
+            mappings(),
+            1,
+            "a host view leaves the pages as they are mapped"
+        );
+        let pinnable = memory.pinnable_view().expect("the pinnable view");
+        assert_eq!((pinnable.first, pinnable.size), (host.first, host.size));
+        assert_eq!(mappings(), PAGES, "a mapping a page, from its file");
+        for n in 0..PAGES {
+            // SAFETY: as above.
+            assert_eq!(usize::from(unsafe { host.first.add(n * page).read() }), n);
+        }
     }
 
     /// A device's hold of a view's memory keeps the view's mapping past the view: the view's
@@ -7601,6 +7754,81 @@ pub(super) mod tests {
         );
         assert_eq!(log.lock().1, [made[0], at], "its import forgotten for good");
         assert!(log.lock().2.is_empty(), "none known");
+    }
+
+    /// Two block offsets can take the same cached import. Replacing one
+    /// block's runs must leave the import known until the last alias goes.
+    #[test]
+    fn known_holds_follow_cached_aliases_across_replacement_and_close() {
+        let mut r = rig(16);
+        let page = r.page;
+        let log: Arc<Mutex<KnownLog>> = Arc::default();
+        r.dec.set_view_imports(logged_imports(&log, 0x1000_0000));
+        let flag = RGFX_SURFACE_PAGES_PRIVATE;
+        let alias = BLOCK + 0x4000;
+        assert_eq!(
+            r.pages_flagged(BLOCK, 0, &[(1, 1)], page, flag),
+            RGFX_STATUS_OK
+        );
+        let at = r.dec.pages_address(&r.device, BLOCK);
+        assert_ne!(at, 0);
+        drop(r.dec.views_of_surfaces().released(BLOCK));
+        assert!(!log.lock().2.contains(&at));
+        for block in [BLOCK, alias] {
+            assert_eq!(
+                r.pages_flagged(block, 0, &[(1, 1)], page, flag),
+                RGFX_STATUS_OK
+            );
+            assert_eq!(r.dec.pages_address(&r.device, block), at);
+        }
+        let view = {
+            let v = r.dec.views_of_surfaces();
+            Arc::clone(&v.private[&alias].view.as_ref().expect("known alias").0)
+        };
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            r.pages_flagged(BLOCK, 0, &[(2, 1)], page, flag),
+            RGFX_STATUS_OK
+        );
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 1);
+        assert!(log.lock().2.contains(&at));
+        let closed = r.dec.views_of_surfaces().context_closed(0);
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 0);
+        assert!(!log.lock().2.contains(&at));
+        drop(closed);
+    }
+
+    /// Releasing one alias leaves the other live. Neither an outstanding
+    /// release nor an external reference to the view survives as a registered
+    /// block when the device resets.
+    #[test]
+    fn a_pending_release_does_not_keep_a_known_block_after_reset() {
+        let mut r = rig(16);
+        let page = r.page;
+        let log: Arc<Mutex<KnownLog>> = Arc::default();
+        r.dec.set_view_imports(logged_imports(&log, 0x1000_0000));
+        let alias = BLOCK + 0x4000;
+        for (block, prime) in [(BLOCK, true), (BLOCK, false), (alias, false)] {
+            assert_eq!(
+                r.pages_flagged(block, 0, &[(1, 1)], page, RGFX_SURFACE_PAGES_PRIVATE),
+                RGFX_STATUS_OK
+            );
+            assert_ne!(r.dec.pages_address(&r.device, block), 0);
+            if prime {
+                drop(r.dec.views_of_surfaces().released(BLOCK));
+            }
+        }
+        let mut views = r.dec.views_of_surfaces();
+        let view = Arc::clone(&views.private[&alias].view.as_ref().expect("known alias").0);
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 2);
+        let release = views.released(BLOCK);
+        assert!(release.is_some());
+        assert!(views.held_known(&view));
+        assert_eq!(view.known_blocks.load(Ordering::Relaxed), 1);
+        views.reset();
+        assert!(!views.held_known(&view));
+        drop(views);
+        drop(release);
     }
 
     /// With no view no block holds keeping its import ([`KEPT_IMPORTS`] set to 0 here), a

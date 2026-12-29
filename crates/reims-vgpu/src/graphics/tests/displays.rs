@@ -788,13 +788,19 @@ fn a_guest_that_stands_still_keeps_its_pointer_until_it_answers() {
     };
     let mut game = Game::new();
     let at = (5.0, 5.0);
-    let asked = |guest: &mut Guest| {
-        let ask = guest.event().expect("an ask");
-        let (header, _) = RgfxMsgHeader::read_from_prefix(&ask).unwrap();
-        assert_eq!(header.r#type, RGFX_EVT_SUBMIT_ROOM);
+    // The guest takes the asks that are there and waits for none: display 0's refresh thread looks
+    // at them too, so a move that begins nothing may be the last before the settle is done, with
+    // no further ask to come. For the same reason the hide is waited for by its effect, not by an
+    // answer an ask could come before.
+    let takes = |guest: &mut Guest| {
+        while let Some(ask) = guest.event_now() {
+            let (header, _) = RgfxMsgHeader::read_from_prefix(&ask).unwrap();
+            assert_eq!(header.r#type, RGFX_EVT_SUBMIT_ROOM);
+        }
     };
     for shows in [true, false] {
-        carried(&device, &mut guest, hide.as_bytes().to_vec());
+        guest.send(&device, hide.as_bytes().to_vec());
+        assert!(eventually(|| mouse.hidden_for().is_some()));
         assert_eq!(game.begin(mouse.as_ref(), at), None, "the first move");
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(1));
@@ -804,16 +810,19 @@ fn a_guest_that_stands_still_keeps_its_pointer_until_it_answers() {
             guest.send(&device, move_cursor(0, 10, 10));
             assert!(eventually(|| mouse.hidden_for().is_none()));
             assert_eq!(game.begin(mouse.as_ref(), at), None, "shown");
-            asked(&mut guest);
+            takes(&mut guest);
             continue;
         }
-        let hold = loop {
-            if let Some(hold) = game.begin(mouse.as_ref(), at) {
-                break hold;
-            }
-            asked(&mut guest);
-        };
-        assert_eq!(hold, Hold::Raw);
+        let mut hold = None;
+        assert!(
+            eventually(|| {
+                takes(&mut guest);
+                hold = game.begin(mouse.as_ref(), at);
+                hold.is_some()
+            }),
+            "it answers, and the settle is never done"
+        );
+        assert_eq!(hold, Some(Hold::Raw));
     }
 }
 
@@ -966,6 +975,9 @@ fn a_display_s_screen_passes_on_the_rate_set_for_it() {
         fn fixed_rate(&self) -> Option<u32> {
             Some(60_000)
         }
+        fn host_rate(&self) -> Option<u32> {
+            Some(120_000)
+        }
         fn scanout(&self, _scanout: Option<Scanout>) {}
         fn present(&self) {}
         fn cursor_image(&self, _image: Option<CursorImage>) {}
@@ -979,6 +991,7 @@ fn a_display_s_screen_passes_on_the_rate_set_for_it() {
         (slot.mode(), slot.rates(), slot.fixed_rate()),
         (Set.mode(), Set.rates(), Some(60_000))
     );
+    assert_eq!(slot.host_rate(), Some(120_000));
 }
 
 /// A device of `count` displays with a connected state, display `i` plugged in where bit `i` of

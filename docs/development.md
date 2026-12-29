@@ -61,11 +61,17 @@ scripts/internal/           what developing the project runs
   tidy_disk.py              removes what landings and lanes leave on the disk,
                             and says what is ours; land.py runs it after a
                             push (tidy_disk_test.py is its test, as land.py's)
+  keep_qemu.py              keeps the commits of QEMU that branches name and
+                            only a lane's clone has; tidy_disk.py runs it
+                            (keep_qemu_test.py is its test, as land.py's)
+  rootstock_pin.py          moves the release of Rootstock that installs take
+                            to its newest, once a day at most
+                            (rootstock_pin_test.py is its test, as land.py's)
   dispatch.sh               potluck's dispatch for a job that names its machine,
                             and to no machine that takes no job of ours; one
                             that asks for no GPU is shown none
                             (dispatch_test.py is its test, as land.py's)
-  mac-lints.sh              clippy and rustdoc for the Mac, and reims-ctl's
+  mac-lints.sh              clippy for the Mac, and reims-ctl's
                             lints for the Mac, Windows and arm64 Linux, on Linux
   conformance.sh            the video decoders' conformance suite in a job,
                             its streams kept between runs
@@ -223,9 +229,17 @@ VM brought back from a suspend starts through that script again, which must then
 gets on unchanged: with others, reims-ctl starts the real QEMU itself.
 
 On an x86-64 host, where TCG emulates the CPU of an arm64 VM, `reims-ctl` asks that QEMU for its
-accelerators. If `-accel help` lists one that QEMU itself doesn't have, and the QEMU starts with it
-on this host, the VM runs with it instead of TCG, on that accelerator's own CPU, and gets the sound
-devices of a VM that isn't emulated.
+accelerators (`-accel help`). One that QEMU itself doesn't have is asked whether it can run the VM's
+macOS on this computer: `qemu-system-aarch64 -machine none -nodefaults -display none -accel
+NAME,check=27.3` says so in one sentence and ends with 0. With any other exit code, or without a
+`check` option, the VM runs on TCG, and a start and `reims-ctl show` give the sentence. A VM
+that was suspended comes back on what it ran on. `crates/reims-ctl/src/engine.rs` decides all of it.
+That accelerator is Rootstock's: `scripts/install-ctl.sh` configures QEMU with it where QEMU's source
+has it for the host's system, Linux or Windows, and puts the monitor of the release that `crates/reims-ctl/src/rootstock.rs` names beside it.
+That is always a published release of Rootstock's, never a commit, and
+`scripts/internal/rootstock_pin.py` moves it to the newest, once a day at most. It checks the archive
+against the release's `SHA256SUMS`, and that its monitor speaks the version of `vendor/qemu`'s half,
+and it commits nothing.
 
 ## reims-ctl's window
 
@@ -252,7 +266,8 @@ light and dark, with no window. The window has no names for a screen reader, as 
   workspace. The two for Windows
   need MinGW's `x86_64-w64-mingw32-gcc` and `-ar` on the PATH (on a Mac, Homebrew's `mingw-w64`), for
   the C ring's build script compiles; where they are missing, the target says so and fails. `make check-ctl-lints` runs its lints alone,
-  every one of them whatever failed before, and names those that failed.
+  every one of them whatever failed before, and names those that failed. A compiler warning in a crate
+  under `crates/reims-ctl-gui/vendor` fails them too, as an install would print it.
 - **Unit tests** sit beside the code. A test of the Vulkan platform runs on an rt device of the
   host's GPU ([testing.md](testing.md)).
 - **VM boots** are the only check of what a guest's frameworks choose and of QEMU's side of the C
@@ -345,16 +360,12 @@ the profile's filter turned over (`--profile ci --ignore-default-filter -E 'not 
 tests `#[ignore]` keeps for a hardware host stay ignored everywhere.
 
 What a landing runs in the lab beside it (`scripts/internal/land.py`, AGENTS.md, "Checking a
-change"): the lints and rustdoc, which take a few minutes and would make this red; the library's
-tests on real GPUs; and reims-ctl's tests on one Linux host, and on a Mac too where the change is to
-what copies files or sets their lengths and holes, which each system does by calls of its own. The
-rest is this workflow's alone.
+change"): the lints, which take a few minutes; the library's tests on real GPUs; and the tests of the
+modules of reims-ctl that a change touches, or that read a file it touches, on one Linux host. The
+rest is this workflow's alone, all of reims-ctl's tests among it.
 Those tests need a `qemu-img`: `REIMS_CTL_TEST_QEMU_IMG` names one, else it is the PATH's or the
 installed reims-ctl's, and without one they fail. `REIMS_CTL_TEST_QEMU_IMG=none` leaves out those
 that run it.
-Otherwise reims-ctl's tests stay on one host because most of this workflow's red runs came from them,
-on every system at once: tests that hold its code to a file elsewhere in the tree, which one host
-finds before the push.
 
 What stays in the lab: the tests ignored for a hardware host (VA-API, NVDEC and NVENC,
 VideoToolbox, Direct3D 11, and their streams); the device tests on real GPUs, the Windows host's
@@ -421,6 +432,12 @@ nightly:
   scanout (`spice_qxl_gl_scanout2`), which only `-spice gl=on` reaches and reims-ctl never passes,
   and polls libslirp's sockets through 4.8's calls by file descriptor, which 4.9's calls by socket
   replace (`net/slirp.c`): on Linux, a socket is its file descriptor.
+- The x86-64 Linux archive, Reims OS's package, and the Windows archive once `vendor/qemu` has
+  Rootstock's accelerator for Windows, have Rootstock's monitor in
+  `qemu/share/qemu/rootstock.bin`, and its licence texts beside it in `rootstock/`. An install goes on
+  without them where Rootstock's release can't be downloaded. The packing tries the download for five
+  minutes more, then stops, and it stops where the monitor and QEMU don't go together (`release.sh`'s
+  `with_rootstock`).
 - Each release also has Reims OS's installer ISO, `reimsos-<version>-x86_64.iso`, and its package
   list, `reimsos-<version>-x86_64.pkgs.txt`, which `SHA256SUMS` covers too. The Reims OS job builds
   them from the same commit, in Arch Linux's container: Reims OS's packages (`os/build-pkgs.sh`),
@@ -457,8 +474,9 @@ nightly:
   and the choice of the nightlies to delete. Run `.github/release.sh` with no arguments for its
   usage.
 - A push that changes the workflow, `release.sh`, `os/`, `scripts/install-ctl.sh` (each
-  platform's build) or `scripts/install.ps1` (which runs it on a user's Windows), on any branch but
-  master, runs it all as a test, making no release and no tag and deleting nothing: it prints what
+  platform's build), `scripts/install.ps1` (which runs it on a user's Windows), `vendor/qemu`, or
+  the release of Rootstock that goes with that QEMU (`scripts/rootstock.sh` and
+  `crates/reims-ctl/src/rootstock.rs`), on any branch but master, runs it all as a test, making no release and no tag and deleting nothing: it prints what
   each archive holds, their checksums, the commands that would make the releases and the nightlies
   a scheduled run would delete. It also builds the commit as a user does, with no version given, by
   `scripts/install-ctl.sh` and then by that install's `reims-ctl update`, and fails unless their
@@ -766,6 +784,11 @@ uncommitted edits among them. `Cargo.lock` stays as committed, unless the checko
 dependencies differ from the pin's. `cargo xtask` runs its cargo steps on the pin, so a change that
 needs the newer metal2vulkan is checked and lands after the pin has moved.
 
+The shader cache's key holds metal2vulkan's `SEMANTICS_VERSION` and none of its code, so a changed
+copy that keeps the version reads shaders of the code before the change. The tests on a local copy
+therefore keep a cache beside each test program, new with each build; a QEMU linked with one takes
+the user's own (`~/.cache/reims-vgpu-rt`), so run it with `HOME` set to an empty directory.
+
 #### Building through kache
 
 [kache](https://github.com/kunobi-ninja/kache) is a compiler cache: run in front of rustc, it stores
@@ -783,7 +806,8 @@ root before each cargo command:
 ```
 
 which, where `kache` is on the PATH, sets `RUSTC_WRAPPER=kache`, `KACHE_LOCAL_ONLY=1` and
-`KACHE_BUILD_SCRIPT_HERMETIC=1`, and leaves the build incremental (it unsets `CARGO_INCREMENTAL`).
+`KACHE_BUILD_SCRIPT_HERMETIC=1` (0 for `cargo check`, `clippy` and `doc`, below), and leaves the build
+incremental (it unsets `CARGO_INCREMENTAL`).
 `cargo xtask check` and `make` run their cargo steps in the environment they are started in.
 
 Builds are incremental, and kache keeps their incremental state (`adaptive_incremental` and
@@ -823,6 +847,16 @@ run kache cannot share (one that fails, writes outside its `OUT_DIR` or declares
 in the target directory, as without it. kache's gc removes a run no target directory has linked to
 for a week; removing the store leaves the links dangling, so remove the target directories built
 through it with it.
+
+`cargo check`, `clippy` and `doc` share no build script's directory: `dev-env.sh` makes `cargo` a
+function of the shell that turns the switch off for them, and `cargo xtask check` and the Makefile
+turn it off for theirs. With it on, kache 2.6.0 refuses a crate now and then, in a new target
+directory most of all: "the existing OUT_DIR for ash links to a sealed build-script run". It shares a
+script's directory only with a crate whose dependencies hold no macro. Its proof of that has each
+library's times in it, and Cargo sets those again of a library it only checked, once kache has ended.
+A crate that starts after that counts as one with a macro. The same command then fails again in that
+target directory; `cargo clean -p CRATE` mends it, as a new target directory does. A build that meets
+it (`nice cargo clippy` goes past the function) is mended so too.
 
 With kache 2.6.0 a new worktree often builds SDL and jemalloc again all the same: it shares their
 runs only while each compile of them can show that no dependency runs a macro, and one that cannot

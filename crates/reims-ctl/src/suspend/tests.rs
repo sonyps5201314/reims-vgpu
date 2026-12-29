@@ -121,7 +121,7 @@ pub(crate) fn under_way_on(vm: &Vm) -> impl Sized {
 
 fn record(vm: &Vm) -> Record {
     Record {
-        version: RECORD_VERSION,
+        version: RECORD_ONE_STREAM,
         suspended: "2026-12-22 03:00:00".into(),
         program: vm.dir.join("disk.img"),
         script: None,
@@ -131,6 +131,7 @@ fn record(vm: &Vm) -> Record {
         tsc_frequency: 3_800_000_000,
         headless: true,
         state_bytes: 0,
+        channel_bytes: Vec::new(),
         changing: false,
         files: Vec::new(),
     }
@@ -141,28 +142,62 @@ const MEMORY: &str = "the guest's memory";
 
 /// QEMU's QMP at a socket, each command answered by `answer`, in place of `{}` where it gives
 /// one; an `Err` is QMP's error. The commands' names, in order. A migration it does not refuse has
-/// it write [`MEMORY`] to the socket it names, or read all that comes from there.
+/// it write [`MEMORY`] to the socket it names, and [`memory_of`] each channel it was set to use, or
+/// read all that comes from there.
 struct Fake {
     dir: SocketDir,
     said: Arc<Mutex<Vec<String>>>,
-    loads: Arc<Mutex<Option<JoinHandle<Vec<u8>>>>>,
+    loads: Arc<Mutex<Option<Loading>>>,
+}
+
+/// A load of a [`Fake`]: what came over each of its streams, once all ended.
+type Loading = JoinHandle<Vec<Vec<u8>>>;
+
+/// What a [`Fake`] gives over its stream `index`: [`MEMORY`] over its first.
+fn memory_of(index: usize) -> String {
+    match index {
+        0 => MEMORY.to_string(),
+        channel => format!("what channel {channel} has of it"),
+    }
 }
 
 /// The answer to a `cont` at which the fake lets the guest run and ends, as a QEMU that crashes.
 const ENDS_RUNNING: &str = "ends";
 
+/// The answer to a command at which the fake answers nothing until its load has ended, and then that
+/// it failed, as a QEMU that waits for its channels.
+const WAITS: &str = "waits";
+
 impl Fake {
     fn new(
         tag: &str,
+        answer: impl FnMut(&str, &Value) -> Option<Result<Value, String>> + Send + 'static,
+    ) -> Fake {
+        Fake::reading(tag, Duration::ZERO, answer)
+    }
+
+    /// [`Fake::new`], which waits for `pace` after each 4 KiB it reads of a load.
+    fn reading(
+        tag: &str,
+        pace: Duration,
         mut answer: impl FnMut(&str, &Value) -> Option<Result<Value, String>> + Send + 'static,
     ) -> Fake {
         let dir = SocketDir::new(tag);
         let said = Arc::new(Mutex::new(Vec::new()));
         let listener = crate::os::UnixListener::bind(dir.0.join("qmp.sock")).unwrap();
         let log = Arc::clone(&said);
-        let loads = Arc::new(Mutex::new(None));
+        let loads = Arc::new(Mutex::new(None::<Loading>));
         let loading = Arc::clone(&loads);
+        let read = move |mut from: crate::os::UnixStream| {
+            let (mut read, mut some) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = std::io::Read::read(&mut from, &mut some) {
+                read.extend(&some[..n]);
+                std::thread::sleep(pace);
+            }
+            read
+        };
         std::thread::spawn(move || {
+            let mut channels = 0;
             let Some(Ok(mut conn)) = listener.incoming().next() else {
                 return;
             };
@@ -172,7 +207,21 @@ impl Fake {
                 let v: Value = serde_json::from_str(&line).unwrap();
                 let command = v["execute"].as_str().unwrap();
                 log.lock().unwrap().push(command.to_string());
-                let answer = answer(command, &v["arguments"]).unwrap_or(Ok(json!({})));
+                let mut answer = answer(command, &v["arguments"]).unwrap_or(Ok(json!({})));
+                if answer.as_ref().is_err_and(|e| e == WAITS) {
+                    if let Some(l) = loading.lock().unwrap().take() {
+                        l.join().unwrap();
+                    }
+                    answer = Ok(json!({ "status": "failed" }));
+                }
+                if let Some(set) = v["arguments"]["capabilities"].as_array() {
+                    assert_eq!(set[0]["capability"], "multifd");
+                    channels = usize::from(set[0]["state"] == true);
+                }
+                if let Some(many) = v["arguments"]["multifd-channels"].as_u64() {
+                    assert_eq!(channels, 1, "set on first");
+                    channels = many as usize;
+                }
                 if answer.as_ref().is_err_and(|e| e == ENDS_RUNNING) {
                     let _ = conn.write_all(b"{\"event\": \"RESUME\"}\n");
                     return;
@@ -180,16 +229,21 @@ impl Fake {
                 let at = v["arguments"]["uri"].as_str();
                 match (at.and_then(|u| u.strip_prefix("unix:")), command) {
                     (Some(at), "migrate") if answer.is_ok() => {
-                        let mut to = crate::os::UnixStream::connect(Path::new(at)).unwrap();
-                        to.write_all(MEMORY.as_bytes()).unwrap();
+                        // All connected before any ends, as QEMU has them.
+                        let streams: Vec<_> = (0..=channels)
+                            .map(|_| crate::os::UnixStream::connect(Path::new(at)).unwrap())
+                            .collect();
+                        for (i, mut to) in streams.into_iter().enumerate() {
+                            to.write_all(memory_of(i).as_bytes()).unwrap();
+                        }
                     }
                     (Some(at), "migrate-incoming") if answer.is_ok() => {
                         let from = crate::os::UnixListener::bind(at).unwrap();
                         *loading.lock().unwrap() = Some(std::thread::spawn(move || {
-                            let mut read = Vec::new();
-                            let mut from = from.incoming().next().unwrap().unwrap();
-                            let _ = std::io::Read::read_to_end(&mut from, &mut read);
-                            read
+                            let streams: Vec<_> = (from.incoming().take(channels + 1))
+                                .map(|from| std::thread::spawn(move || read(from.unwrap())))
+                                .collect();
+                            streams.into_iter().map(|s| s.join().unwrap()).collect()
                         }));
                     }
                     _ => {}
@@ -208,10 +262,18 @@ impl Fake {
         Qmp::connect(&self.dir.0.join("qmp.sock"), Duration::from_secs(20)).unwrap()
     }
 
-    /// What it was given to load, once that ended.
+    /// What it was given to load over its one stream, once that ended.
     fn loaded(&self) -> String {
+        let mut streams = self.streams();
+        assert_eq!(streams.len(), 1);
+        streams.remove(0)
+    }
+
+    /// What it was given to load over each of its streams, once all ended.
+    fn streams(&self) -> Vec<String> {
         let loads = self.loads.lock().unwrap().take().expect("a load");
-        String::from_utf8(loads.join().unwrap()).unwrap()
+        let read = |stream| String::from_utf8(stream).unwrap();
+        loads.join().unwrap().into_iter().map(read).collect()
     }
 
     /// The commands since the client's `qmp_capabilities`, a poll said again left out.
@@ -345,9 +407,13 @@ fn a_saved_qemu_runs_on_and_uses_its_state_up() {
 }
 
 /// A save QEMU refuses or that fails says why, the graphics device's reason as a sentence of its
-/// own with the VM's name in it, removes what it wrote and lets the guest run on
+/// own with the VM's name in it, and a processor's that was too late with what to do, removes what
+/// it wrote and lets the guest run on
 #[test]
 fn a_suspend_that_fails_lets_the_guest_run_on() {
+    const LATE: &str = "t was not suspended, and runs on: one of its processors did not stop in time, as can \
+             happen while this computer is short of memory. Suspend t again in a moment; if that \
+             keeps failing, shut macOS down in it and start it again";
     let answers = [
         ("No space", "t was not suspended, and runs on: No space"),
         (
@@ -359,6 +425,14 @@ fn a_suspend_that_fails_lets_the_guest_run_on() {
         (
             "reims-graphics-pci: the device was not saved: No space left on device",
             "t was not suspended, and runs on: the device was not saved: No space left on device",
+        ),
+        (
+            "pre-save for rootstock failed: vCPU 1 has not come to a stop between two instructions",
+            LATE,
+        ),
+        (
+            "pre-save for rootstock failed: the monitor's own vCPU has not come to a stop",
+            LATE,
         ),
     ];
     for (why, said) in answers {
@@ -416,6 +490,33 @@ fn a_failed_save_whose_guest_does_not_run_on_says_the_way_on() {
         };
         let said = format!("{:#}", answer.unwrap_err());
         assert_eq!(said, format!("t was not suspended: No space. {way_on}"));
+    }
+}
+
+/// A QEMU that hangs holds a suspend for a minute at a step, or five as it stops the VM, not for as
+/// long as a save may take: only the save itself has that time.
+#[test]
+fn a_hung_qemu_has_the_long_wait_in_the_save_alone() {
+    assert!(STANDS_WAIT <= Duration::from_secs(60) && STOP_WAIT <= Duration::from_secs(300));
+    for (tag, refuses, waits) in [
+        ("sus-hung-stop", "stop", STANDS_WAIT),
+        ("sus-hung-save", "migrate", STANDS_WAIT),
+        ("sus-hung-not", "", QMP_WAIT),
+    ] {
+        let env = Env::new("suspend-hung");
+        let vm = vm(&env);
+        let fake = Fake::new(tag, move |command, _| match command {
+            c if c == refuses => Some(Err("refused".into())),
+            "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+            _ => None,
+        });
+        let mut q = fake.connect();
+        let saved = save(&mut q, &vm, record(&vm), &mut |_| {}, &GO, &|| false);
+        assert_eq!(
+            (saved.is_ok(), q.waits()),
+            (refuses.is_empty(), waits),
+            "{tag}"
+        );
     }
 }
 
@@ -633,6 +734,43 @@ fn a_refusal_that_can_pass_is_asked_again() {
     );
     let held = "an app uses graphics memory that a suspend can't save: quit some of your apps";
     assert_eq!(tried(None, false, &[held, memory]), (1, 1, false));
+}
+
+/// A VM on Rootstock whose processor was too late to stop for its save is saved at the second try,
+/// having run on in between, and the user is told of the wait alone.
+#[test]
+fn a_save_that_a_processor_was_late_for_is_tried_again() {
+    let env = Env::new("suspend-late");
+    let vm = vm(&env);
+    let mut saves = 0;
+    let fake = Fake::new("sus-late", move |command, _| match command {
+        "migrate" => {
+            saves += 1;
+            None
+        }
+        "query-migrate" if saves == 1 => Some(Ok(json!({
+            "status": "failed",
+            "error-desc": "pre-save for rootstock failed: vCPU 1 has not come to a stop between \
+                           two instructions",
+        }))),
+        "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+        _ => None,
+    });
+    let (mut q, mut told) = (fake.connect(), Vec::new());
+    while_it_passes(
+        &mut None,
+        &GO,
+        &mut |line| told.push(line.to_owned()),
+        |progress| save(&mut q, &vm, record(&vm), progress, &GO, &|| false),
+    )
+    .unwrap();
+    assert!(saved(&vm));
+    let said = fake.said();
+    let asked = |command: &str| said.iter().filter(|c| *c == command).count();
+    assert_eq!((asked("stop"), asked("cont")), (2, 1), "{said:?}");
+    let wait = "the VM is busy: trying again for up to 10 seconds";
+    let writes = "saving: writing it to the disk";
+    assert_eq!(told, [SAVING, wait, writes]);
 }
 
 /// Every file below `dir` with its bytes and its time of last change.
@@ -1187,6 +1325,267 @@ fn a_load_gives_qemu_the_state_as_it_wrote_it() {
     assert_eq!(fake.loaded(), MEMORY);
 }
 
+/// Suspends the VM of `env` on a QEMU that gives its memory over `channels` channels.
+fn suspended_over(env: &Env, tag: &str, channels: usize) -> (Vm, Fake) {
+    let vm = vm(env);
+    let record = Record {
+        version: RECORD_VERSION,
+        channel_bytes: vec![0; channels],
+        ..record(&vm)
+    };
+    let fake = Fake::new(tag, |command, _| {
+        (command == "query-migrate").then(|| Ok(json!({ "status": "completed" })))
+    });
+    let (mut q, go) = (fake.connect(), AtomicBool::new(false));
+    save(&mut q, &vm, record, &mut |_| {}, &go, &|| false).unwrap();
+    (vm, fake)
+}
+
+/// A QEMU that gives the guest's memory over channels has each in a file of its own, which its user
+/// alone may read, and gets each back as it was; its channels are off again once each has ended, for
+/// a reims-ctl from before them.
+#[test]
+fn a_state_over_channels_comes_back() {
+    let env = Env::new("suspend-channels");
+    let (vm, fake) = suspended_over(&env, "sus-channels", 3);
+    let off = "migrate-set-capabilities";
+    assert_eq!(
+        fake.said(),
+        [
+            "stop",
+            off,
+            "migrate-set-parameters",
+            "migrate",
+            "query-migrate",
+            off
+        ]
+    );
+    let s = open(&vm).unwrap();
+    assert_eq!((s.record.version, s.record.channel_bytes.len()), (3, 3));
+    // A list says it, and a report's state.txt, which both go by this.
+    assert_eq!(since(&vm).as_ref(), Some(&s.record.suspended));
+    let said = runtime::state_line(&vm, None, None);
+    let since = format!("suspended since {}: ", s.record.suspended);
+    assert!(said.starts_with(&since), "{said}");
+    let streams = s.record.streams(&s.dir);
+    let taken = |(at, _): &(PathBuf, u64)| crate::os::allocated(&at.metadata().unwrap());
+    let all: u64 = streams.iter().map(taken).sum();
+    assert_eq!(kept_bytes(&vm.dir), all, "a snapshot counts them all");
+    for (i, (at, bytes)) in streams.iter().enumerate() {
+        let file = std::fs::File::open(at).unwrap();
+        assert_eq!(*bytes, file.metadata().unwrap().len());
+        #[cfg(unix)]
+        if crate::testenv::keeps_modes(&vm.dir) {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let mut stream = Vec::new();
+        packed::unpack(&file, &mut stream, &GO).unwrap();
+        assert_eq!(stream, memory_of(i).as_bytes());
+    }
+
+    let mut asked = 0;
+    let fake = Fake::new("sus-channels-load", move |command, _| {
+        (command == "query-migrate").then(|| {
+            asked += 1;
+            let status = if asked > 5 { "completed" } else { "active" };
+            Ok(json!({ "status": status }))
+        })
+    });
+    s.load_on(&mut fake.connect(), &vm, &[&GO]).unwrap();
+    assert_eq!(
+        fake.said(),
+        [
+            off,
+            "migrate-set-parameters",
+            "migrate-incoming",
+            "query-migrate",
+            off,
+            "cont"
+        ]
+    );
+    assert_eq!(fake.streams(), [0, 1, 2, 3].map(memory_of));
+    assert!(!saved(&vm) && !vm.state_socket().exists());
+}
+
+/// A state one of whose channels' files is missing or was cut short is refused before a QEMU runs, and
+/// one whose channel changed on the disk fails its load, saying that. Each is kept.
+#[test]
+fn a_state_with_a_broken_channel_is_refused_and_kept() {
+    let env = Env::new("suspend-channel-broken");
+    let (vm, _) = suspended_over(&env, "sus-chb", 3);
+    let channel = stream_file(&vm.dir.join(DIR), 2);
+    let whole = std::fs::read(&channel).unwrap();
+
+    std::fs::remove_file(&channel).unwrap();
+    let e = format!("{:#}", open(&vm).err().unwrap());
+    assert!(e.contains("state-2") && saved(&vm), "{e}");
+    std::fs::write(&channel, &whole[..whole.len() - 1]).unwrap();
+    let e = format!("{:#}", open(&vm).err().unwrap());
+    let says = format!(
+        "state-2 has {} bytes, not the {}",
+        whole.len() - 1,
+        whole.len()
+    );
+    assert!(e.contains(&says) && saved(&vm), "{e}");
+
+    let mut changed = whole.clone();
+    changed[10] ^= 1;
+    std::fs::write(&channel, &changed).unwrap();
+    let fake = Fake::new("sus-chb-load", |command, _| {
+        (command == "query-migrate").then(|| Err(WAITS.to_string()))
+    });
+    let s = open(&vm).expect("whole, as far as its length tells");
+    let e = s.load_on(&mut fake.connect(), &vm, &[&GO]).unwrap_err();
+    let why = format!("{e:#}");
+    assert!(
+        why.starts_with("its saved state is damaged (piece 0: "),
+        "{why}"
+    );
+    assert!(!fake.said().contains(&"cont".to_string()) && saved(&vm));
+
+    std::fs::write(&channel, &whole).unwrap();
+    assert!(open(&vm).is_ok());
+}
+
+/// Ctrl-C ends a load whose QEMU answers nothing as it waits for its channels, long before it has the
+/// whole state, which is kept
+#[test]
+fn ctrl_c_ends_a_load_that_waits_for_its_channels() {
+    let env = Env::new("suspend-channel-stop");
+    let (vm, _) = suspended_over(&env, "sus-chs", 2);
+    // Of zeros, at 4 KiB in 5 ms: 80 s.
+    let mut long = std::io::Read::take(std::io::repeat(0), 64 << 20);
+    let channel = stream_file(&vm.dir.join(DIR), 1);
+    let mut file = std::fs::File::create(&channel).unwrap();
+    packed::pack(&mut long, &mut file, &AtomicU64::new(0), &GO).unwrap();
+    let mut record = read(&vm).unwrap();
+    record.channel_bytes[0] = file.metadata().unwrap().len();
+    write_record(&vm.dir.join(DIR).join(RECORD), &record).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let pressed = Arc::clone(&stop);
+    let fake = Fake::reading(
+        "sus-chs-load",
+        Duration::from_millis(5),
+        move |command, _| {
+            (command == "query-migrate").then(|| {
+                pressed.store(true, Ordering::SeqCst);
+                Err(WAITS.to_string())
+            })
+        },
+    );
+    let s = open(&vm).unwrap();
+    let began = Instant::now();
+    let e = s.load_on(&mut fake.connect(), &vm, &[&stop]).unwrap_err();
+    assert_eq!(e.to_string(), "it was interrupted");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert!(open(&vm).is_ok(), "kept whole");
+}
+
+/// A load over channels takes as long as it takes, though QEMU answers nothing meanwhile: only one
+/// that takes no more of the state for as long as an answer may take is given up.
+#[test]
+fn a_load_that_goes_on_outlasts_the_wait_for_an_answer() {
+    let env = Env::new("suspend-long-load");
+    let vm = vm(&env);
+    let load = |tag: &str, goes_on: bool| {
+        let mut asked = 0;
+        let fake = Fake::new(tag, move |command, _| {
+            (command == "query-migrate").then(|| {
+                asked += 1;
+                if asked == 1 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                Ok(json!({ "status": "completed" }))
+            })
+        });
+        let mut q = fake.connect();
+        q.answers_within(Duration::from_millis(500)).unwrap();
+        let given = Arc::new(AtomicU64::new(1));
+        let unpacking = Unpacking {
+            stop: Arc::new(AtomicBool::new(false)),
+            given: Arc::clone(&given),
+            threads: Vec::new(),
+        };
+        let ended = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while goes_on && !ended.load(Ordering::SeqCst) {
+                    given.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let loaded = Saved::wait_loaded(&mut q, &vm, &[], Some(unpacking));
+            ended.store(true, Ordering::SeqCst);
+            loaded
+        })
+    };
+    load("sus-long-load", true).unwrap();
+    let e = load("sus-hung-load", false).unwrap_err();
+    assert!(e.is::<Unanswered>(), "{e:#}");
+}
+
+/// The state goes over a channel for each of the VM's CPUs, up to eight, where the QEMU that runs the
+/// VM says it can, and over one stream on one from before them. An arm64 VM's goes over one.
+#[test]
+fn an_older_qemu_gives_its_state_over_one_stream() {
+    let ask = |tag: &str, profile, cpus: usize, can: Result<Value, String>| {
+        let fake = Fake::new(tag, move |command, args| match command {
+            "qom-get" => {
+                assert_eq!(args["property"], SNAPSHOT_CHANNELS);
+                Some(can.clone())
+            }
+            "query-cpus-fast" => Some(Ok(vec![json!({}); cpus].into())),
+            _ => None,
+        });
+        channels(&mut fake.connect(), profile)
+    };
+    let none = "Property 'reims-graphics-pci.snapshot-channels' not found";
+    let (x86, arm) = (Profile::Q35X86_64, Profile::VmappleArm64);
+    assert_eq!(ask("sus-old", x86, 8, Err(none.into())), 0);
+    assert_eq!(ask("sus-arm", arm, 8, Ok(json!(true))), 0);
+    let threads = std::thread::available_parallelism().unwrap().get();
+    for (tag, cpus, over) in [
+        ("sus-new-1", 1, 0),
+        ("sus-new-4", 4, 4),
+        ("sus-new-12", 12, 8),
+    ] {
+        let over = if threads == 1 { 0 } else { over.min(threads) };
+        assert_eq!(ask(tag, x86, cpus, Ok(json!(true))), over, "{tag}");
+    }
+}
+
+/// Where the disk fills up under one channel, its connection closes, at which QEMU gives up, and that
+/// is why the save fails, whatever becomes of the other streams.
+#[test]
+fn a_full_disk_under_a_channel_is_why_a_save_fails() {
+    let env = Env::new("suspend-channel-full");
+    let vm = vm(&env);
+    let socket = state_socket(&vm).unwrap();
+    let listener = crate::os::UnixListener::bind(&socket).unwrap();
+    let mut files: Vec<_> = (0..3)
+        .map(|i| std::fs::File::create(stream_file(&env.root, i)).unwrap())
+        .collect();
+    // It takes no byte.
+    files[1] = std::fs::File::open(stream_file(&env.root, 1)).unwrap();
+    let at = socket.clone();
+    let packing = std::thread::spawn(move || {
+        let (written, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        pack_streams(&listener, &at, files, &written, &stop)
+    });
+    let mut qemu: Vec<_> = (0..3)
+        .map(|_| crate::os::UnixStream::connect(&socket).unwrap())
+        .collect();
+    let piece = vec![7; 1 << 20];
+    while qemu[1].write_all(&piece).is_ok() {}
+    drop(qemu);
+    let e = packing.join().unwrap().unwrap_err();
+    assert!(e.is::<packed::Unwritten>(), "{e:#}");
+    assert!(!socket.exists());
+}
+
 /// A start killed before it connected to its QEMU leaves that waiting for the state on its socket:
 /// the next one gives it the state, and where there is no socket to give it on, says so in the end
 #[test]
@@ -1274,8 +1673,7 @@ fn a_damaged_state_is_refused_and_the_vm_still_boots_fresh() {
 fn a_full_disk_is_why_a_save_fails() {
     let env = Env::new("suspend-full");
     let vm = vm(&env);
-    let state = env.root.join("state");
-    let mut packing = Packing::start(&vm, &state).unwrap();
+    let mut packing = Packing::start(&vm, &env.root, 0).unwrap();
     let socket = vm.state_socket();
     drop(crate::os::UnixStream::connect(&socket).unwrap());
     packing.joined().unwrap();
@@ -1325,7 +1723,7 @@ fn a_state_of_an_earlier_reims_ctl_still_comes_back() {
     keep(RECORD_VERSION + 1, MEMORY.len() as u64);
     let e = format!("{:#}", open(&vm).err().unwrap());
     assert!(
-        e.contains("a newer reims-ctl suspended it (record 3, and this one reads up to 2)"),
+        e.contains("a newer reims-ctl suspended it (record 4, and this one reads up to 3)"),
         "{e}"
     );
 }
@@ -1537,6 +1935,68 @@ fn the_qemu_a_vm_ran_on_is_kept() {
     );
     let again = keep_qemu(&dir, &program, now.clone()).unwrap();
     assert_eq!(again, (program, now));
+}
+
+/// A build with symbolic links in it, to a file and to a folder, is kept whole on a file system that
+/// takes none, each as what it leads to, last changed when that was; a link to a folder it is in,
+/// which has no end so, is refused
+#[test]
+#[cfg(unix)]
+fn a_build_s_links_are_kept_where_the_file_system_takes_none() {
+    let env = Env::new("suspend-links");
+    let build = env.root.join("build");
+    std::fs::create_dir_all(build.join("lib")).unwrap();
+    let lib = build.join("lib/libz.so.1");
+    std::fs::write(&lib, "z").unwrap();
+    let day = std::time::SystemTime::now() - Duration::from_secs(86400);
+    let f = std::fs::OpenOptions::new().write(true).open(&lib).unwrap();
+    f.set_modified(day).unwrap();
+    // The file system of CI's FAT disk takes none to begin with, and so has none in a build.
+    if !crate::testenv::links("libz.so.1", &build.join("lib/libz.so"))
+        || !crate::testenv::links("lib", &build.join("lib64"))
+    {
+        return;
+    }
+    let kept = |turn: &steps::Turn| {
+        let to = env.root.join("kept");
+        let _ = std::fs::remove_dir_all(&to);
+        turn.run(|| link_tree(&build, &to)).map(|()| to)
+    };
+    let mut refused = Vec::new();
+    steps::refused_in_turn(kept, |to, step| {
+        if !step.starts_with("symlink ") {
+            return;
+        }
+        let to = to.unwrap();
+        for name in [
+            "lib/libz.so.1",
+            "lib/libz.so",
+            "lib64/libz.so.1",
+            "lib64/libz.so",
+        ] {
+            assert_eq!(
+                std::fs::read(to.join(name)).unwrap(),
+                b"z",
+                "{step}: {name}"
+            );
+            assert!(same_build(&to.join(name), &lib), "{step}: {name}");
+        }
+        let link = |name| std::fs::read_link(to.join(name)).is_ok();
+        let links = (link("lib/libz.so"), link("lib64"));
+        assert_eq!(links, (step != "symlink libz.so", step != "symlink lib64"));
+        refused.push(step.to_owned());
+    });
+    refused.sort();
+    assert_eq!(refused, ["symlink lib64", "symlink libz.so"]);
+
+    assert!(crate::testenv::links("..", &build.join("lib/up")));
+    let mut said = Vec::new();
+    steps::refused_in_turn(kept, |to, step| {
+        if step == "symlink up" {
+            said.push(format!("{:#}", to.unwrap_err()));
+        }
+    });
+    assert!(said[0].ends_with("leads to a folder it is in"), "{said:?}");
 }
 
 /// An arm64 VM's firmware and the configuration that firmware reads lie outside QEMU's build, where

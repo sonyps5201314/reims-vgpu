@@ -17,6 +17,9 @@ mod import;
 mod lease;
 mod thread_times;
 mod threads;
+mod throttle;
+mod vcpu_clock;
+mod vcpu_waits;
 mod vm;
 
 use std::ffi::CStr;
@@ -42,6 +45,9 @@ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_
 pub use lease::{GuestMemoryLease, lease_guest_memory};
 pub(crate) use thread_times::{keep_thread_name, thread_times};
 pub use threads::LinuxThreads;
+pub use throttle::throttled_for_heat_ms;
+pub use vcpu_clock::{each_vcpu_clock, open_vcpu_clocks};
+pub use vcpu_waits::vcpus_waited_ms;
 pub use vm::{LinuxVm, RegionMemory};
 
 #[cfg(test)]

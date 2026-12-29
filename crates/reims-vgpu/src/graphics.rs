@@ -716,12 +716,12 @@ fn pool_source<P: ApiPlatform>(
 /// one (`given`, [`GraphicsConfig::pool`]) and whose GPU's memory heaps took a range of them
 /// (`ranged`, [`pool_range`]); `None` where it offers one. The device writes it once, at its
 /// start, at warn: without the pool it offers no `POOL`, and so no `SURFACE_CACHE_EVERY`
-/// ([`cache_every`]). QEMU gives no addresses on a
-/// machine that is neither a PC machine (an x86 target whose PCI host answers `pci-hole64-end`)
-/// nor vmapple, on a vmapple machine whose room is 0, and on a PC machine where no whole GiB of
-/// addresses lies from the end of the PCI host's 64-bit window to the top quarter of the guest's
-/// physical addresses (under KVM and WHPX, to the host's at most) (`reims_graphics_pool_room` and
-/// `reims_graphics_pool_room_machine` in `hw/display/reims-graphics-pci.c`).
+/// ([`cache_every`]). QEMU gives no addresses on a machine that is neither a PC machine (an x86
+/// target whose PCI host answers `pci-hole64-end`) nor vmapple, on a vmapple machine whose room is
+/// 0, and on a PC machine where no whole GiB of addresses lies from the end of the PCI host's
+/// 64-bit window to the top quarter of the guest's physical addresses (under KVM and WHPX, to the
+/// host's at most) (`reims_graphics_pool_room` and `reims_graphics_pool_room_machine` in
+/// `hw/display/reims-graphics-pci.c`).
 fn no_pool(given: bool, ranged: bool) -> Option<&'static str> {
     match (given, ranged) {
         (_, true) => None,
@@ -888,7 +888,9 @@ static COUNTS_THREAD: std::sync::Once = std::sync::Once::new();
 /// process's: each look is an entry ([`entry::run`]), so once the process's exit began the thread
 /// parks for good at its next one. A device on a test's platform starts none. Where the host
 /// refuses the thread, the counts are written at the devices' resets and the process's exit alone,
-/// and a warning says so.
+/// and a warning says so. At each look it writes the line of each window's frames that were much
+/// later than the guest draws, too, where there were any ([`late_frames::look`]), and the line of
+/// the pipelines the guest's dispatches waited for (`rt_platform::variant_waits`).
 fn start_counts_thread() {
     COUNTS_THREAD.call_once(|| {
         #[expect(
@@ -914,7 +916,11 @@ fn rewrite_counts() {
         while open_wait::sleep_owed(next) {
             entry::run(open_wait::say_owed);
         }
-        entry::run(|| reims_vgpu_vulkan::answer::write_changed_counts(&mut looks));
+        entry::run(|| {
+            reims_vgpu_vulkan::answer::write_changed_counts(&mut looks);
+            late_frames::look();
+            reims_vgpu_vulkan::rt_platform::variant_waits::look();
+        });
     }
 }
 
@@ -3138,6 +3144,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         static ANSWER: OnceLock<bool> = OnceLock::new();
         entry::run(|| {
             *ANSWER.get_or_init(|| {
+                late_frames::look();
+                reims_vgpu_vulkan::rt_platform::variant_waits::look();
                 let may_exit = P::process().quiesce(bound);
                 if !may_exit {
                     reims_vgpu_vulkan::exit_gate::write_counts_ahead();
@@ -8645,6 +8653,10 @@ impl Screen for HeadlessScreen {
         headless_rates(self.mode.refresh_mhz)
     }
 
+    fn host_rate(&self) -> Option<u32> {
+        None
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         self.shown.set_scanout(scanout);
     }
@@ -8847,6 +8859,10 @@ impl Screen for ScreenSlot {
 
     fn fixed_rate(&self) -> Option<u32> {
         self.state.lock().screen.fixed_rate()
+    }
+
+    fn host_rate(&self) -> Option<u32> {
+        self.state.lock().screen.host_rate()
     }
 
     fn shape_step(&self) -> Option<(u32, u32)> {
@@ -9165,11 +9181,10 @@ impl Screen for WindowScreen {
             (None, None) => geometry::offered_mode(pixels),
         };
         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
-        let on = self.window.screen();
         Mode {
             width: clamp(width),
             height: clamp(height),
-            refresh_mhz: on.map_or(self.refresh_mhz, |s| hz_to_mhz(s.refresh_hz)),
+            refresh_mhz: self.host_rate().unwrap_or(self.refresh_mhz),
             scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
         }
     }
@@ -9188,6 +9203,11 @@ impl Screen for WindowScreen {
     /// borderless: the display offers every size at it alone, at most the screen's rate.
     fn fixed_rate(&self) -> Option<u32> {
         reims_vgpu_window::env::settings().refresh_mhz
+    }
+
+    /// The rate of the host screen the window is on now, as its OS's side last found it.
+    fn host_rate(&self) -> Option<u32> {
+        self.window.screen().map(|s| hz_to_mhz(s.refresh_hz))
     }
 
     /// Its mode changes with the drawable the window last drew into ([`Shown::drawn`]) and with

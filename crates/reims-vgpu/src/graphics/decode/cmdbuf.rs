@@ -245,7 +245,7 @@ use super::commit_order::Until;
 use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
-use super::helpers::{Hand, Slots};
+use super::helpers::{Hand, Slots, WalkGuard};
 use super::lane::{Lane, Turn};
 use super::own_copy::Place;
 use super::prepass::{Ahead, state_named, states_named};
@@ -4231,6 +4231,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         };
         let hand = self.shared.helpers.hand(Box::new(job));
+        let walking = WalkGuard(&hand, &slots);
         #[cfg(test)]
         if self.shared.helper_first.load(Ordering::Relaxed) {
             hand.wait_started();
@@ -4253,13 +4254,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             stats: DealStats::default(),
         };
         let walked = self.deal_here(ops, &mut deal, cb, events, split);
-        // The helper starts no chunk more, and its walk ends before this one's, which it is part
-        // of; one it never started is let go of here.
-        slots.stop_at(0);
-        match hand.take_back() {
-            Some(job) => drop(job),
-            None => hand.wait(),
-        }
+        // The helper's walk ends before this one's, which it is part of.
+        drop(walking);
         let s = &deal.stats;
         // Every chunk walked in its deal: what its queue's next buffer is cut by.
         if let Some(split) = split.as_ref().filter(|_| deal.next == n) {

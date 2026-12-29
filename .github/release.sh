@@ -429,6 +429,11 @@ third_party() { # PLATFORM ARCHIVE-ROOT CARRIED
   echo "Bundled:"
   echo "- QEMU, qemu/: vendor/qemu at $qemu_sha, from $url."
   echo "  Its licence: third-party/qemu/."
+  if [[ -e $root/qemu/share/qemu/rootstock.bin ]]; then
+    echo "- Rootstock's monitor, qemu/share/qemu/rootstock.bin, from"
+    echo "  $(sed -n 's/^pub const URL: &str = "\(.*\)";$/\1/p' "$ROOT/crates/reims-ctl/src/rootstock.rs")."
+    echo "  Its licences and what it holds of others: qemu/share/qemu/rootstock/."
+  fi
   if [[ -e $root/bin/reims-util || -e $root/bin/reims-util.exe ]]; then
     util_rev=$(sed -n 's/^pub const REV: &str = "\([0-9a-f]*\)";$/\1/p' "$ROOT/crates/reims-ctl/src/reims_util.rs")
     echo "- reims-util, bin/: https://github.com/steelbrain/reims-util at $util_rev, the commit"
@@ -538,6 +543,25 @@ opener() {
   cp "$dir/release/reims-ctl-open.exe" "$root/$OPENER"
 }
 
+# with_rootstock QEMU PLATFORM: stops the packing where QEMU, the one of an x86-64 archive, can't run
+# arm64 VMs on Rootstock, but on Windows where its source hasn't Rootstock for Windows. An install goes on without Rootstock's monitor where its release can't be
+# downloaded (scripts/rootstock.sh); here that would take it from everybody who updates, so the
+# download is tried for five minutes more. Reims OS's packages are packed here too.
+with_rootstock() {
+  local share=$1/share/qemu pause
+  [[ $2 != windows-* || -n $("$ROOT/scripts/rootstock.sh" option "$ROOT/vendor/qemu" "$2") ]] || return 0
+  for pause in 20 40 60 80 100; do
+    [[ ! -e $share/rootstock.bin ]] || break
+    echo "package: the install has no monitor of Rootstock's; its release is tried again in $pause s"
+    sleep "$pause"
+    "$ROOT/scripts/rootstock.sh" monitor "$ROOT/crates/reims-ctl/src/rootstock.rs" "$share"
+  done
+  # Which needs no KVM, nor Windows' hypervisor: that the monitor is there, and speaks the version of QEMU's half.
+  "$1/bin/qemu-system-aarch64" -machine none -nodefaults -display none -accel rootstock,check=abi ||
+    die "the archive's QEMU can't run arm64 VMs on Rootstock"
+  [[ -s $share/rootstock/LICENSE ]] || die "the archive has Rootstock's monitor without its licence"
+}
+
 package() { # PLATFORM VERSION STAGE OUT
   local platform=$1 version=$2 stage out exe='' builds name root b f util_rev util_src='' carried=''
   stage=$(unix "$3") out=$(unix "$4")
@@ -550,6 +574,8 @@ package() { # PLATFORM VERSION STAGE OUT
   [[ ! -e $root ]] || die "$root exists"
   mkdir -p "$root/bin" "$root/third-party/qemu" "$root/third-party/graft"
   cp -R "${builds[0]}" "$root/qemu"
+  # What is printed here is the archive's path alone.
+  [[ $platform != *-x86_64 ]] || with_rootstock "$root/qemu" "$platform" >&2
   # What QEMU's install holds for a build to link against, which nothing in the archive runs:
   # headers, static libraries and pkg-config files (libfdt's, from QEMU's dtc subproject).
   [[ ! -d $root/qemu/include ]] || find "$root/qemu/include" -delete

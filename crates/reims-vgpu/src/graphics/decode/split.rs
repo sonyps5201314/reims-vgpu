@@ -327,6 +327,12 @@
 //! device caches told at the commit, in the chunks' order) is done once. A `cbpar` trace event
 //! gives each buffer's chunks and their walks, and a `cbdeal` event each chunk's.
 //!
+//! More threads than two are not worth it. A short stream of many passes (40 to 68 KiB of ops, 64
+//! passes) walked on up to four, only behind work the GPU ran in less than two threads walked it,
+//! gave 24 and 27% more frames of 256x256 on an integrated Intel GPU where other work held half
+//! the processors, but took 5 to 10% longer between two frames where they were idle, and changed
+//! nothing at 1920x1200, where the GPU never waits for the walk (measured).
+//!
 //! **The chunks after the first.** The first chunk is short, for the GPU to start soon. Each part
 //! costs its submission, though, and between two parts the GPU waits for the next one's: a
 //! composite of 140 to 200 KiB of ops, WindowServer's over a 5K display in Mission Control, went
