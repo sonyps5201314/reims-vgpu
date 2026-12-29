@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use reims_vgpu::{
     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GuestArch,
-    PoolAddFn, PoolConfig, PoolRemoveFn, RawDoorbell, Refused, RegionMemory, ScanoutWrittenFn,
+    GuestSetsClockFn, PoolAddFn, PoolConfig, PoolRemoveFn, RawDoorbell, Refused, RegionMemory,
+    ScanoutWrittenFn,
 };
 #[cfg(not(windows))]
 use reims_vgpu::{DoorbellAt, GraphicsRouteDoorbellFn};
@@ -299,6 +300,25 @@ pub type RvgGraphicsScanoutWrittenFn = Option<
     ) -> bool,
 >;
 
+/// `guest_sets_clock(ctx, sets)`: whether the guest sets its wall clock itself each time it is told
+/// that time passed which its clock may not have counted (rvg_graphics_device_resumed), from now on.
+/// True as the guest's graphics driver says so, which an arm64 macOS guest's does once a start,
+/// where it found the step macOS's kernel takes at a wake; false as the driver says otherwise, and at
+/// each reset, whatever the last call said. For such a guest the host keeps the guest's CPU counter
+/// from counting the time the VM was stopped or the host slept: the guest's waits are by that counter
+/// too, and time counted by both is counted twice. Every other guest's counter counts that time, as
+/// nothing else puts its clock right.
+///
+/// rvg_graphics_device_snapshot_load calls nothing: the host saves what the guest last said with the
+/// VM's own state.
+///
+/// Thread: the host's own, inside rvg_graphics_device_mmio_write_taking or
+/// rvg_graphics_device_reset, with no lock of the library's held. It may wait for a lock (QEMU's BQL),
+/// but not for one the host holds around that call. May call: nothing of the library's. Without it
+/// the guest is told of the time all the same.
+pub type RvgGraphicsGuestSetsClockFn =
+    Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, sets: bool)>;
+
 /// The graphics device's callbacks.
 ///
 /// The cursor's three tell the host the guest's cursor on each of the device's displays, which
@@ -342,6 +362,8 @@ pub struct RvgGraphicsCallbacks {
     /// Whether the guest wrote a display's scanout since the last call, from the host's dirty
     /// log. Without it every refresh draws the scanout again while the window shows it.
     pub scanout_written: RvgGraphicsScanoutWrittenFn,
+    /// Whether the guest sets its wall clock itself after a stop and after the host's sleep.
+    pub guest_sets_clock: RvgGraphicsGuestSetsClockFn,
 }
 
 // SAFETY: repr(C), a u32 first; a pointer and optional function pointers.
@@ -490,6 +512,12 @@ pub struct RvgGraphicsDeviceConfig {
     /// with 0 refuses a snapshot whose guest holds GPU memory. Refused (RVG_ERR_INVALID_ARGUMENT):
     /// any other value.
     pub loads_snapshot: u32,
+    /// Whether the guest's CPU is emulated (QEMU's TCG), not the host's own: 0 or 1. At 1 a guest
+    /// whose mouse the window drives is sent motion with no press, release or scrolling at most
+    /// every 4 ms, and at a refresh of its displays, what moved meanwhile added up: macOS works
+    /// through each move in several processes, which takes an emulated guest much CPU time. At
+    /// 0 it is sent each move as it comes. Refused (RVG_ERR_INVALID_ARGUMENT): any other value.
+    pub guest_cpu_emulated: u32,
     /// Where the guest's BAR 2 is memory the host gives rather than the region the library makes
     /// for the host to map into the guest (VMware, whose hypervisor maps no memory of a process's
     /// into the guest, and whose host shares the guest's RAM): the host's memory the region lies
@@ -621,6 +649,11 @@ unsafe fn create(
         1 => true,
         _ => return RVG_ERR_INVALID_ARGUMENT,
     };
+    let guest_cpu_emulated = match c.guest_cpu_emulated {
+        0 => false,
+        1 => true,
+        _ => return RVG_ERR_INVALID_ARGUMENT,
+    };
     let pool_host_memory = match c.pool_host_memory {
         0 => false,
         1 => true,
@@ -689,12 +722,14 @@ unsafe fn create(
             pool_add: pool_add(t, callbacks.pool_add),
             pool_remove: pool_remove(t, callbacks.pool_remove),
             scanout_written: scanout_written(t, callbacks.scanout_written),
+            guest_sets_clock: guest_sets_clock(t, callbacks.guest_sets_clock),
         },
         window: window.is_some().then(|| window_configs.next()).flatten(),
         display_count: c.display_count,
         display_windows: window_configs.collect(),
         memory_map,
         guest_arch,
+        guest_cpu_emulated,
         pool,
         pool_host_memory,
         headless_mode: Some((c.headless_mode_width, c.headless_mode_height)),
@@ -757,6 +792,16 @@ fn scanout_written(t: Ctx, f: RvgGraphicsScanoutWrittenFn) -> Option<ScanoutWrit
         })
     });
     Some(written)
+}
+
+/// The host's guest_sets_clock, called with the table's ctx.
+fn guest_sets_clock(t: Ctx, f: RvgGraphicsGuestSetsClockFn) -> Option<GuestSetsClockFn> {
+    let f = f?;
+    let sets_clock: GuestSetsClockFn = Arc::new(move |sets| {
+        // SAFETY: the host's function over its ctx.
+        ffi::host_call("guest_sets_clock", || unsafe { f(t.get(), sets) });
+    });
+    Some(sets_clock)
 }
 
 /// The BAR, the offset in it and the length scanout_written names a span at a region offset by,
@@ -917,8 +962,9 @@ pub extern "C" fn rvg_quiesce_for_exit(timeout_ms: u64) -> bool {
 /// `reims-vgpu: degradation counts: <code> <n>, ...`, every degradation counted since the process
 /// began, and after it `reims-vgpu: counts: <code> <n>, ...`, every measure of its work, where any
 /// was counted and where either changed since the library last wrote them, then the log's count of
-/// its repeated lines. Then two lines only the ask writes: the library's build,
-/// `reims-vgpu: build <commit> on metal2vulkan <commit>`, and, where the ask before this one was 2
+/// its repeated lines. Then the lines only the ask writes: the library's build,
+/// `reims-vgpu: build <commit> on metal2vulkan <commit>`, the late frames of each window that showed
+/// any frame, `reims-vgpu: late frames of display <n>: ...`, and, where the ask before this one was 2
 /// to 60 s earlier, the pacing line of the span between the two: presents a second, the GPU's time
 /// a frame and the CPU time of the guest's vCPU threads, of the library's by role and of the rest
 /// of the process (docs/conventions.md). For a host asked for them while its guest runs, so that a
@@ -1131,6 +1177,7 @@ pub unsafe extern "C" fn rvg_graphics_device_mmio_read(
 /// every earlier message carried out (each lock tried, nothing allocated); else the control thread
 /// takes it. What the guest sees is the same either way but for when the event comes. On any
 /// thread, the vCPU's included. Calls back: raise_interrupt, as above; and on the calling thread
+/// guest_sets_clock, as the guest's driver says so and at a STATUS write of 0, and
 /// route_doorbell, dropping the routes of the queues a STATUS write of 0 ends, and those on a
 /// doorbell page a DOORBELL_PAGE_BIND write binds to another context.
 ///
@@ -1257,8 +1304,8 @@ unsafe fn set_doorbell(device: *mut RvgGraphicsDevice, doorbell: RawDoorbell) ->
 /// Called inside raise_interrupt, it is the one reset that waits for none of that work,
 /// which may then write the guest's memory after it returns: the raise's thread may hold those
 /// locks, and the work it raises for began before the reset and ends only once this returns. QEMU's
-/// raise_interrupt never resets the device. Calls back: route_doorbell, on the calling thread,
-/// dropping the routes of the queues it ends; no other callback.
+/// raise_interrupt never resets the device. Calls back, on the calling thread: guest_sets_clock with
+/// false, and route_doorbell, dropping the routes of the queues it ends; no other callback.
 ///
 /// # Safety
 /// `device` is a live graphics device handle.
@@ -1370,6 +1417,26 @@ pub unsafe extern "C" fn rvg_graphics_device_disk_full(device: *mut RvgGraphicsD
         unsafe { live(device, "rvg_graphics_device_disk_full") }
             .device
             .disk_full(full);
+    })
+}
+
+/// Tells the device's windows that the host has the VM stand still because its disk does not answer
+/// (`waits`), or that the VM runs again, which it does by itself once the disk answers. While it
+/// waits, each window's title says so. On any thread, the host's lock held or not: waits for
+/// nothing. Calls back: never.
+///
+/// # Safety
+/// `device` is a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_disk_waits(
+    device: *mut RvgGraphicsDevice,
+    waits: bool,
+) {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        unsafe { live(device, "rvg_graphics_device_disk_waits") }
+            .device
+            .disk_waits(waits);
     })
 }
 

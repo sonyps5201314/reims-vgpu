@@ -845,3 +845,66 @@ fn a_decoder_maps_one_picture_at_a_time() {
     assert_eq!(rows, [Some(1080), Some(1080)], "both read back whole");
     assert_eq!(MAPPED.lock().1, 1, "one frame mapped at a time");
 }
+
+/// Two streams of one small shape on a leased GPU, both decoders in use, have spares made
+/// (`nvdec::decoder`'s `reserve`), and the next stream takes one and decodes to the pictures it
+/// has on a decoder made for it.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_burst_of_leased_decoders_takes_spares_with_identical_pixels() {
+    use crate::nvidia::nvdec::decoder::{TAKEN, destroy_kept, spare_count};
+    use crate::nvidia::on_demand::{GpuSource, OnDemand};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+    let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
+    let owner = OnDemand::new(Arc::clone(&gpu), &runtime, |_| {});
+    for (profile, codec) in [
+        (Profile::H264High, AnnexBCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc),
+        (Profile::HevcMain10, AnnexBCodec::Hevc),
+    ] {
+        destroy_kept();
+        let input = encoded(
+            &gpu,
+            &EncodeParams {
+                width: 384,
+                height: 272,
+                coding_order: false,
+                ..params(profile)
+            },
+            8,
+        );
+        let leased = || AnnexBDecoder::new(GpuSource::from(owner.lease()), codec, &runtime);
+        let expected = picture_md5s(&mut leased(), &input);
+        assert!(!expected.is_empty());
+        destroy_kept();
+        let started = || {
+            let mut decoder = leased();
+            (decoder.parameter_sets(&input.0)).expect("the parameter sets");
+            drop(decoder.decode(&input.1[0]).expect("the first picture"));
+            decoder
+        };
+        // Two streams start one after the other. On a host so busy that they are no run, more than
+        // a second apart, two more do.
+        let mut streams = Vec::new();
+        for _ in 0..10 {
+            streams.extend([started(), started()]);
+            let limit = runtime.deadline_in(Duration::from_secs(3));
+            while spare_count(&gpu) < 4 && runtime.now() < limit {
+                runtime.sleep_until(runtime.deadline_in(Duration::from_millis(5)));
+            }
+            if spare_count(&gpu) == 4 {
+                break;
+            }
+        }
+        assert_eq!(spare_count(&gpu), 4, "{profile:?}");
+        let taken = TAKEN.load(Ordering::Relaxed);
+        let mut third = leased();
+        assert_eq!(picture_md5s(&mut third, &input), expected);
+        assert_eq!(TAKEN.load(Ordering::Relaxed), taken + 1);
+        drop((streams, third));
+        destroy_kept();
+    }
+}

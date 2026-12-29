@@ -73,6 +73,35 @@ impl Env {
     }
 }
 
+/// The tests that take `$test`'s steps between them, each refused in its turn, or the operation cut
+/// off at it: in processes of their own under nextest, as one alone takes a minute. With the name
+/// of a step that `fails`, more of them cut it off as it undoes itself after that one.
+macro_rules! share_turns {
+    ($test:ident $(, $fails:literal)?) => {
+        crate::testenv::share_turns!($test:
+            first false None, 0, second false None, 1, third false None, 2, fourth false None, 3,
+            cut_first true None, 0, cut_second true None, 1, cut_third true None, 2,
+            cut_fourth true None, 3 $(,
+            undo_first true Some($fails), 0, undo_second true Some($fails), 1,
+            undo_third true Some($fails), 2, undo_fourth true Some($fails), 3)?);
+    };
+    ($test:ident: $($name:ident $cut:literal $fails:expr, $nth:literal),*) => {
+        mod $test {
+            $(#[test]
+            fn $name() {
+                let turns = reims_restore::sys::steps::Turns {
+                    cut: $cut,
+                    fails: $fails,
+                    nth: $nth,
+                    of: 4,
+                };
+                super::$test(turns);
+            })*
+        }
+    };
+}
+pub(crate) use share_turns;
+
 /// The programs on PATH that reims-ctl asks of the host's hardware, but for `vulkaninfo`, whose
 /// name a test gives a report (logs.rs): of its GPUs and displays, `nvidia-smi` through NVIDIA's
 /// driver, `nmcli` and `iw` of its Wi-Fi, `bluetoothctl` and `busctl` of its Bluetooth, and
@@ -176,6 +205,35 @@ impl Drop for Env {
             }
         }
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Whether `dir`'s file system keeps a file's permissions, as FAT's does not, whose files all have
+/// what its mount gives (`.github/fat-disk.sh`).
+#[cfg(unix)]
+pub fn keeps_modes(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let tried = dir.join("mode.try");
+    std::fs::write(&tried, "").unwrap();
+    let mut kept = [0o600, 0o640].into_iter().map(|mode| {
+        let _ = std::fs::set_permissions(&tried, std::fs::Permissions::from_mode(mode));
+        std::fs::metadata(&tried).unwrap().permissions().mode() & 0o777 == mode
+    });
+    let kept = kept.all(|k| k);
+    std::fs::remove_file(&tried).unwrap();
+    kept
+}
+
+/// Makes `at` a link to `to`, and whether its file system takes one, as FAT and exFAT do not, which
+/// CI runs the tests of a VM's own files on too (`.github/fat-disk.sh`): a test goes on there without
+/// what the link is for.
+#[cfg(unix)]
+#[must_use]
+pub fn links(to: impl AsRef<Path>, at: &Path) -> bool {
+    match std::os::unix::fs::symlink(to, at) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => false,
+        Err(e) => panic!("link {}: {e}", at.display()),
     }
 }
 
@@ -311,8 +369,10 @@ pub fn toml_path(p: &Path) -> String {
 }
 
 /// A qemu-img for the tests that run one: `REIMS_CTL_TEST_QEMU_IMG`, else one on the PATH, else
-/// the installed reims-ctl's; reims-ctl runs it as the one beside its QEMU (`REIMS_CTL_QEMU`).
-/// None where there is none, and the test says it is skipped.
+/// the one of the reims-ctl installed here; and the environment set so that the code under test
+/// runs it (`install::qemu_img`). A host without one fails `test`, since a run that left it out
+/// would read as green. `REIMS_CTL_TEST_QEMU_IMG=none` leaves these tests out on purpose: they
+/// get None.
 pub fn qemu_img_for(env: &Env, test: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) {
         "qemu-img.exe"
@@ -334,14 +394,8 @@ pub fn qemu_img_for(env: &Env, test: &str) -> Option<PathBuf> {
         )
         .filter(|p| p.is_file())
     };
-    let found = std::env::var_os("REIMS_CTL_TEST_QEMU_IMG")
-        .map(PathBuf::from)
-        .or_else(on_path)
-        .or_else(installed);
-    let Some(img) = found else {
-        eprintln!("{test}: skipped: no qemu-img here (REIMS_CTL_TEST_QEMU_IMG names one)");
-        return None;
-    };
+    let named = std::env::var_os("REIMS_CTL_TEST_QEMU_IMG");
+    let img = qemu_img_among(named, || on_path().or_else(installed), test)?;
     let qemu = if cfg!(windows) {
         "qemu-system-x86_64.exe"
     } else {
@@ -349,6 +403,25 @@ pub fn qemu_img_for(env: &Env, test: &str) -> Option<PathBuf> {
     };
     env.set("REIMS_CTL_QEMU", img.with_file_name(qemu));
     Some(img)
+}
+
+/// The qemu-img `named` for the tests, else the one `here` finds; None where `named` is `none`.
+fn qemu_img_among(
+    named: Option<OsString>,
+    here: impl FnOnce() -> Option<PathBuf>,
+    test: &str,
+) -> Option<PathBuf> {
+    if named.as_deref() == Some(OsStr::new("none")) {
+        eprintln!("{test}: skipped, as REIMS_CTL_TEST_QEMU_IMG=none asks");
+        return None;
+    }
+    let found = named.map(PathBuf::from).or_else(here);
+    Some(found.unwrap_or_else(|| {
+        panic!(
+            "{test} needs a qemu-img, and there is none here: install QEMU's, or name one in \
+             REIMS_CTL_TEST_QEMU_IMG (none leaves out the tests that need one)"
+        )
+    }))
 }
 
 /// Runs the qemu-img at `img` with `args`, failing the test where it fails.
@@ -389,6 +462,60 @@ pub fn script_function(script: &str, name: &str) -> String {
     script[start..start + len].to_string()
 }
 
+/// The folder for the directory of a test that clones a repository in it: the temporary one, or on
+/// Windows the nearest above it with no apostrophe in its path, as git clones from no folder there
+/// whose path has one. reims-ctl and its installers clone from an address on the web alone.
+pub fn git_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    let plain = |d: &&Path| !cfg!(windows) || !d.to_string_lossy().contains('\'');
+    temp.ancestors().find(plain).unwrap().to_path_buf()
+}
+
+/// `path` as a word of a shell's script, whatever letters it has: a person's home, and GitHub's
+/// runs of these tests (.github/odd-host.sh), have a space and an apostrophe in it.
+pub fn sh(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    sh_text(&match cfg!(windows) {
+        true => path.replace('\\', "/"),
+        false => path.into_owned(),
+    })
+}
+
+/// `text`, which may hold a path, as JSON does, as a word of a shell's script. In quotes whether it
+/// needs them or not, by which [`program`] tells it from a path put there by hand.
+pub fn sh_text(text: &str) -> String {
+    let word = format!("'{}'", text.replace('\'', "'\\''"));
+    let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    words.push(word.clone());
+    word
+}
+
+/// The words that [`sh_text`] made.
+static WORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Fails a test whose stand-in program's `script` has a path of the test's own in it that is no word
+/// of [`sh`]'s or [`sh_text`]'s: it runs here, and not where that path has a space or an apostrophe.
+fn refuse_unquoted(script: &str) {
+    let mut left = script.to_string();
+    for word in WORDS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        left = left.replace(word, "");
+    }
+    let temp = std::env::temp_dir().to_string_lossy().into_owned();
+    let temp = temp.trim_end_matches(['/', '\\']);
+    // On Windows also with the slashes sh takes, and as JSON has it.
+    for at in [
+        temp.to_string(),
+        temp.replace('\\', "/"),
+        temp.replace('\\', r"\\"),
+    ] {
+        assert!(
+            !left.contains(&at),
+            "a path by hand in a stand-in program's script: put it there with testenv::sh, or the \
+             text that holds it with testenv::sh_text: {left}"
+        );
+    }
+}
+
 /// bash, as a shell finds it on PATH: on Windows MSYS2's, which the installer runs in. A
 /// `Command::new("bash")` there looks in System32 before PATH, and takes WSL's launcher where
 /// WSL is installed: it ran none of these tests on GitHub's Windows runners, which have WSL
@@ -415,6 +542,7 @@ pub fn bash() -> std::process::Command {
 /// with it, before this returns.
 #[cfg(unix)]
 pub fn program(path: &Path, script: &str) -> PathBuf {
+    refuse_unquoted(script);
     use std::io::Write;
     let mut sh = std::process::Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
@@ -440,6 +568,7 @@ pub fn program(path: &Path, script: &str) -> PathBuf {
 /// holds the script and `path.cmd` runs it in MSYS2's or Git's `sh`, the path returned.
 #[cfg(windows)]
 pub fn program(path: &Path, script: &str) -> PathBuf {
+    refuse_unquoted(script);
     let on_path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
             std::env::split_paths(&p)
@@ -469,7 +598,9 @@ pub fn program(path: &Path, script: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    use super::qemu_img_among;
 
     /// The tags of the tests' own temporary directories in `text`, each with its line: the tag of
     /// each [`super::Env`] and [`super::SocketDir`], and of each directory a test names
@@ -514,6 +645,177 @@ mod tests {
             }
         }
         tags
+    }
+
+    /// A host without a qemu-img fails the tests that need one, and only `none` leaves them out: a
+    /// run on Windows without one had passed with 59 tests unrun, which then failed on GitHub.
+    #[test]
+    fn no_qemu_img_fails_a_test_that_needs_one() {
+        let without = std::panic::catch_unwind(|| qemu_img_among(None, || None, "t"));
+        let why = *without.unwrap_err().downcast::<String>().unwrap();
+        assert!(why.contains("REIMS_CTL_TEST_QEMU_IMG"), "{why}");
+        let here = || Some(PathBuf::from("here"));
+        assert_eq!(qemu_img_among(None, here, "t"), here());
+        let named = |n: &str| qemu_img_among(Some(n.into()), here, "t");
+        assert_eq!(named("one"), Some(PathBuf::from("one")));
+        assert_eq!(named("none"), None);
+    }
+
+    /// The operations whose steps a test refuses, or cuts off at each ([`super::share_turns`]), write,
+    /// read and look through [`reims_restore::sys::steps`] alone, so that a step added to one of
+    /// these modules has its turn by itself. A rename is refused elsewhere by clippy.toml.
+    #[test]
+    fn what_has_its_steps_refused_goes_through_them_alone() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Of what is read already, or renamed as clippy.toml has it.
+        let no_step = [
+            "std::fs::rename(",
+            "m.is_file()",
+            "file_type()?.is_dir()",
+            "steps::",
+        ];
+        let calls = [
+            "std::fs::",
+            "File::open(",
+            "File::create(",
+            "File::create_new(",
+            "OpenOptions::new(",
+            ".exists()",
+            ".is_file()",
+            ".is_dir()",
+            ".read_dir()",
+            ".read_link()",
+            ".canonicalize()",
+        ];
+        // The types of std::fs, which are no calls.
+        let types = ["File", "Metadata", "Permissions", "TryLockError"];
+        let mut plain = Vec::new();
+        for module in [
+            "compact", "create", "migrate", "new_disk", "opencore", "upgrade",
+        ] {
+            let text = std::fs::read_to_string(src.join(module).with_extension("rs")).unwrap();
+            let own = [
+                "\n#[cfg(test)]\nmod tests",
+                "\n#[cfg(test)]\npub(crate) mod tests",
+            ];
+            let end = own.iter().find_map(|m| text.find(m)).unwrap();
+            for (n, line) in text[..end].lines().enumerate() {
+                let mut left = line.trim().to_string();
+                for allowed in no_step {
+                    left = left.replace(allowed, "");
+                }
+                for of in types {
+                    left = left.replace(&format!("std::fs::{of}"), of);
+                }
+                if !left.starts_with("//") && calls.iter().any(|c| left.contains(c)) {
+                    plain.push(format!("{module}.rs:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(plain.is_empty(), "no steps: {plain:#?}");
+    }
+
+    /// No path is told by a `/` alone, which begins and parts none of Windows's own: `has_root`,
+    /// `is_absolute` and `std::path::is_separator` know the host's. Where a `/` is right, as for a file
+    /// of Linux's own, a comment before the line says so, beginning with "`/` alone: "
+    #[test]
+    fn no_path_is_told_by_a_slash_alone() {
+        fn files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                match e.path() {
+                    p if p.is_dir() => files(&p, found),
+                    p if p.extension().is_some_and(|x| x == "rs") => found.push(p),
+                    _ => {}
+                }
+            }
+        }
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = Vec::new();
+        for src in ["src", "../reims-ctl-gui/src"] {
+            files(&here.join(src), &mut sources);
+        }
+        let slash = |call: &str| [format!("{call}('/')"), format!("{call}(['/', ' '])")];
+        let told: Vec<String> = ["starts_with", "find"]
+            .iter()
+            .flat_map(|c| slash(c))
+            .collect();
+        let mut alone = Vec::new();
+        for file in sources {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let own = text.find("mod tests {\n").unwrap_or(text.len());
+            let mut before = "";
+            for (n, line) in text[..own].lines().enumerate() {
+                if told.iter().any(|t| line.contains(t)) && !before.contains("// `/` alone: ") {
+                    alone.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+                }
+                before = line;
+            }
+        }
+        assert!(alone.is_empty(), "{alone:#?}");
+    }
+
+    /// The tests that CI runs on a FAT disk make their links through [`super::links`], which says
+    /// where the disk takes none: one made by hand passes on every other disk.
+    #[test]
+    fn the_tests_run_on_a_fat_disk_make_no_link_by_hand() {
+        let ci = super::repo_file(".github/workflows/ci.yml");
+        let run = "test(/^(snapshot|suspend|vm)::/)";
+        assert!(ci.contains(run), "ci.yml's FAT disk runs other tests");
+        fn tests(at: &Path, found: &mut Vec<(PathBuf, String)>) {
+            if at.is_dir() {
+                for e in std::fs::read_dir(at).unwrap() {
+                    tests(&e.unwrap().path(), found);
+                }
+            } else if let Ok(text) = std::fs::read_to_string(at) {
+                let own = match at.ends_with("tests.rs") {
+                    true => Some(text.as_str()),
+                    false => text.split_once("mod tests {\n").map(|(_, t)| t),
+                };
+                found.extend(own.map(|t| (at.to_owned(), t.to_owned())));
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for module in ["snapshot", "suspend", "vm"] {
+            let before = found.len();
+            tests(&src.join(module), &mut found);
+            tests(&src.join(module).with_extension("rs"), &mut found);
+            assert!(found.len() > before, "{module}'s tests");
+        }
+        for (file, text) in found {
+            let by_hand = text.lines().find(|l| l.contains("symlink("));
+            assert_eq!(by_hand, None, "{}: use testenv::links", file.display());
+        }
+    }
+
+    /// A stand-in program's script with a path by hand in it is refused on every host, not only
+    /// where that path has a space or an apostrophe.
+    #[test]
+    fn a_path_by_hand_in_a_stand_in_program_is_refused() {
+        let env = super::Env::new("stand-in-words");
+        let (at, held) = (env.root.join("program"), env.root.join("it's held"));
+        std::fs::write(&held, "held").unwrap();
+        let json = format!("{{\"held\": {:?}}}", held.to_string_lossy());
+        let script = format!(
+            "#!/bin/sh\ncat {}\nprintf %s {}\n",
+            super::sh(&held),
+            super::sh_text(&json)
+        );
+        let said = std::process::Command::new(super::program(&at, &script))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&said.stdout).trim_end(),
+            format!("held{json}")
+        );
+        for by_hand in [
+            format!("cat {}", held.display()),
+            format!("cat \"{}\"", held.display()),
+            format!("echo '{json}'"),
+        ] {
+            let made = std::panic::catch_unwind(|| super::program(&at, &by_hand));
+            assert!(made.is_err(), "{by_hand}");
+        }
     }
 
     /// No two tests name one temporary directory. cargo test runs the tests as threads of one

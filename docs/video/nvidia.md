@@ -19,6 +19,7 @@ driver 13.4, on CachyOS) unless they say otherwise.
 | The context's life: open while a session uses it | `src/nvidia/on_demand.rs` |
 | NVDEC's binding: caps, decoder, pictures, mapping, status, reconfiguration | `src/nvidia/nvdec.rs`, `src/nvidia/nvdec/ffi.rs`, `src/nvidia/nvdec/ffi/vp9.rs` |
 | An NVDEC decoder and its pictures: surfaces, stand-ins, the copy out | `src/nvidia/nvdec/decoder.rs` |
+| Spare decoders for runs of short streams ("Spare decoders for short streams") | `src/nvidia/nvdec/decoder/reserve.rs` |
 | The codec module's accelerators on NVDEC, one a codec | `src/nvidia/nvdec/h264.rs`, `hevc.rs`, and AV1's, for VideoToolbox's decoders alone ([devices.md](devices.md), "AV1 on arm64 guests"), `av1.rs` with its binding `src/nvidia/nvdec/ffi/av1.rs`, and VP9's, likewise, `vp9.rs` |
 | The decoder of whole Annex B access units, which the reims-graphics device's video drives | `src/nvidia/annex_b.rs` |
 | The failures NVDEC reports, which fail the pictures after them | `src/nvidia/decode.rs` |
@@ -165,20 +166,28 @@ The device's arm chooses the runtime device's own GPU, by its PCI address,
 where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
 
 - **The GPU's context is open only while a session uses it**
-  (`nvidia::OnDemand`), and for a minute after the last one. An idle
-  context holds some GPUs' memory below its full clock: with it retained, a
-  Vulkan load that fills an RTX 2080 ran at 6,800 of 7,000 MHz and took 3.2 %
-  longer (2.710 to 2.796 ms a command buffer), and was back at its full clock
-  and time at once after the release (**measured**, potluck job 128168). An RTX
-  3090 did the same: 9,501 of 9,751 MHz, blits 2.7 % and copies 1.6 % longer
-  (**measured**, job 128838). An RTX 5080's clocks under such a load were the
-  same either way (job 128140). Under a load that leaves the GPU idle most of
-  the time the context does the opposite, as it holds the clocks up: a command
-  buffer took 0.166 ms with it and 0.42 to 0.67 ms without on the RTX 3090,
-  0.348 and 0.512 ms on the RTX 2080, 0.183 and 0.252 ms on the RTX 5080 (the
-  same jobs). Letting it go gives a light load the clocks a native host gives
-  it, and so longer command buffers than it had beside the context. The
-  arm opens the context as the device is made, for the caps and the trial
+  (`nvidia::OnDemand`), and for a minute after the last one. An open context
+  holds some GPUs' memory below its full clock under a load that fills the
+  GPU, for as long as it is open. In guests on an RTX 2080 such a load ran at
+  6,800 of 7,000 MHz two and four minutes after the open, and a command buffer
+  took about 1 % longer (2.65 against 2.62 ms, in phases of 6 s; **measured**,
+  job 130560). A native Vulkan load lost more, but each of its arms lasted
+  about 8 s, from the open on: 3.2 % on the RTX 2080 (2.710 to 2.796 ms, job
+  128168), 2.7 % for blits and 1.6 % for copies on an RTX 3090, at 9,501 of
+  9,751 MHz (job 128838), and nothing on an RTX 5080 (job 128140).
+  Under a load that leaves the GPU idle most of the time, as a desktop does, a
+  context holds the clocks up for its first seconds alone. An RTX 5080 left P2
+  17 to 19 s after the open and was at P8 after 19 to 21 s, the context still
+  open in a process beside QEMU (three times, a guest's still desktop at
+  3840x2160 and 120 Hz, job 163442). In guests on the RTX 2080 an app that
+  drew 60 frames a second had P8, memory at 405 MHz, a GPU time of 0.02 ms and
+  the same frame times one to two minutes after the start, whether QEMU held
+  the context or not (**measured**, job 130560). So holding it does a desktop
+  no lasting good. The native arms of about 8 s showed the first seconds
+  alone: 0.166 ms a command buffer with the context and 0.42 to 0.67 ms
+  without on the RTX 3090, 0.348 and 0.512 ms on the RTX 2080, 0.183 and
+  0.252 ms on the RTX 5080.
+  The arm opens the context as the device is made, for the caps and the trial
   import below, and lets it go when no session comes; before that it has NVDEC
   answer the caps that only a stream's check asks, so that the check opens
   nothing. A session opens it again on a thread of its own as the session is
@@ -197,9 +206,8 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   later. A player's video played 0.13 s later; in one of the two boots 0.26 s,
   nearly half of it before its session was made. No picture was dropped after
   that, and a session made while the context lingered started as before.
-  **What it gains**: a full load ran at 7,000 MHz in place of 6,800 in the same
-  boots, 1.2 % less time a command buffer in the guest; on the RTX 3090 the
-  clocks and times above; on the RTX 5080 nothing. Letting it go drops the kept
+  **What it gains** is the time above under a full load: about 1 % in a guest
+  on the RTX 2080, and nothing seen on the RTX 5080. Letting it go drops the kept
   decoders, the registrations of guest memory and the imported caches, which a
   later session makes again. A session that an app keeps open but idle, as a
   paused video's in a browser, keeps the context open.
@@ -400,6 +408,39 @@ the model.
   ffmpeg's own NVDEC decode gave the same 5 wrong frames (**measured**, 2026-11-27,
   jobs 77377 and 77392; [bugs.md](bugs.md), U36). VideoToolbox's decoders copy no
   failed picture, so each such frame fails to the guest as a decode error.
+
+### Spare decoders for short streams
+
+A decoder a session closes is kept for the next (`nvdec::decoder`), but a page
+of short clips has several open at once, and each one more waits for
+`cuvidCreateDecoder` before its first picture. So the second of two like
+requests for a small H.264 or HEVC decoder within a second, at most one kept
+decoder being left for a third, has a worker make up to four spares
+(`src/nvidia/nvdec/decoder/reserve.rs`): the first two of the size asked, the
+others of a larger one asked in the last 30 s, which serves both. A spare has at
+most 8 MiB of decode surfaces. It counts against the kept decoders' 512 MiB,
+goes before any of them, and goes with the GPU's idle context as they do.
+Four of them, of 400x272 to 960x544, took 15 to 56 MiB of an RTX 2080's memory
+in all (**measured**), which had all of it back once they went.
+
+**Measured** with 25 decoders of each kind, one after the other, with a test's
+own build of the library, H.264 and HEVC at 640x368:
+
+| | RTX 2080 | RTX 5080 Laptop GPU, its host busy |
+|---|---|---|
+| a decoder made, the GPU idle before it | 14 to 15 ms | 60 to 142 ms (20 to 36 at best) |
+| a decoder made beside a film's decode | 14 ms | 28 to 30 ms |
+| a kept one taken | 0.02 ms | 0.03 ms |
+| a stream's first picture, its decoder made | 21 to 27 ms | 29 to 46 ms |
+| a stream's first picture, on a kept one | 8 to 10 ms | 7 to 8 ms |
+
+(Medians.) On the RTX 2080 a film's decode does not wait for a decoder made
+beside it: its calls took 6.6 ms at 1080p and 25.0 ms at 4K beside one, against
+6.5 and 24.7 ms. NVDEC makes one decoder at a time, though: one asked for 2 ms
+after another was begun took 23 ms there, not 15. So a stream no kept decoder
+serves can wait for one spare. On Windows, not measured by us, the change's
+author had the longest decode command of a page of clips go from 33.2 ms to
+1.9 ms on an RTX 5080.
 
 ### Concealment
 
@@ -651,6 +692,9 @@ its place at the next frame, which is an IDR picture
     picture's decode returns while the picture before it is mapped and its
     copies run, into another surface, and no more than one picture of a
     decoder is mapped at once ("The binding", Threads);
+  - `a_burst_of_leased_decoders_takes_spares_with_identical_pixels`
+    (`src/nvidia/annex_b/tests.rs`): two like streams have spares made, and the
+    next one takes one and decodes to the same pictures;
   - `libvpx_streams_decode_to_libvpx_frames` and
     `a_stream_that_starts_after_its_key_frame_decodes_from_the_key_frame`
     (`src/nvidia/annex_b/vp9_tests.rs`): the codec module's two libvpx

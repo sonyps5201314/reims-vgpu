@@ -82,6 +82,16 @@ pub trait Runtime: Send + Sync {
     /// asked for, or ends the process.
     fn spawn(&self, name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
+    /// [`Runtime::spawn`] for work nothing needs, whose start may fail with no harm: `Err` where no
+    /// thread starts, on every runtime.
+    fn spawn_optional(
+        &self,
+        name: &'static str,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<()> {
+        self.spawn(name, body)
+    }
+
     /// Now, on the monotonic clock, which counts the time the host sleeps.
     fn now(&self) -> MonoTime;
 
@@ -465,6 +475,11 @@ mod counted {
                 runtime,
                 looks: Mutex::new(HashMap::new()),
             }
+        }
+
+        /// The runtime counted, as a virtual one, whose clock a test moves.
+        pub fn counted(&self) -> &R {
+            &self.runtime
         }
 
         /// How many waits `thread` has made on the runtime so far: each [`Bell`] wait's

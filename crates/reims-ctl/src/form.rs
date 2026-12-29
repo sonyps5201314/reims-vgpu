@@ -11,6 +11,7 @@
 
 use crate::cells;
 use crate::create::{CpuLayout, NAME_PLACEHOLDER};
+use crate::host::Profile;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -45,8 +46,13 @@ pub struct Field {
     pub unit: String,
     pub value: Value,
     pub show_if: Option<(&'static str, Vec<&'static str>)>,
+    /// The choice, and its option, that hide the field.
+    pub hide_if: Option<(&'static str, &'static str)>,
     /// The number past which a text field says more, and what ([`Field::note`]).
     pub over: Option<(u32, String)>,
+    /// The kind of VM whose RAM a text field sets, which says where that leaves the host too little
+    /// ([`Field::note`]).
+    pub ram_of: Option<Profile>,
     /// What the field names anew, where it does, and the names that can't have ([`Form::wrong`]).
     pub names: Option<(Names, Vec<Taken>)>,
     /// What becomes of it left empty, where its form says so.
@@ -138,7 +144,9 @@ impl Field {
                 path: false,
             },
             show_if: None,
+            hide_if: None,
             over: None,
+            ram_of: None,
             names: None,
             empty: None,
             refused: Vec::new(),
@@ -173,7 +181,9 @@ impl Field {
             unit: String::new(),
             value: Value::Choice { options, index },
             show_if: None,
+            hide_if: None,
             over: None,
+            ram_of: None,
             names: None,
             empty: None,
             refused: Vec::new(),
@@ -190,7 +200,9 @@ impl Field {
             unit: String::new(),
             value: Value::Toggle(on),
             show_if: None,
+            hide_if: None,
             over: None,
+            ram_of: None,
             names: None,
             empty: None,
             refused: Vec::new(),
@@ -227,6 +239,12 @@ impl Field {
     /// Has the field say what `over` holds while its number is above the one there.
     pub fn over(mut self, over: Option<(u32, String)>) -> Field {
         self.over = over;
+        self
+    }
+
+    /// Has the field say where the RAM it gives a VM of `profile` leaves the host too little.
+    pub fn ram_of(mut self, profile: Profile) -> Field {
+        self.ram_of = Some(profile);
         self
     }
 
@@ -268,18 +286,28 @@ impl Field {
     }
 
     /// What to say of the number that is filled in, which is taken all the same.
-    pub fn note(&self) -> Option<&str> {
+    pub fn note(&self) -> Option<String> {
         let Value::Text { text, .. } = &self.value else {
             return None;
         };
+        if let Some(profile) = self.ram_of {
+            let mib = crate::vm::parse_size_mib(text).ok()?;
+            return crate::create::memory_short(mib, profile);
+        }
         let (most, said) = self.over.as_ref()?;
-        (text.trim().parse::<u32>().ok()? > *most).then_some(said)
+        (text.trim().parse::<u32>().ok()? > *most).then(|| said.clone())
     }
 
     /// Shows the field while the field `key` shows with one of `values`, and always in a form
     /// without a field `key`.
     pub fn show_if(mut self, key: &'static str, values: &[&'static str]) -> Field {
         self.show_if = Some((key, values.to_vec()));
+        self
+    }
+
+    /// Hides the field while the choice `key` has `value`.
+    pub fn hide_if(mut self, key: &'static str, value: &'static str) -> Field {
+        self.hide_if = Some((key, value));
         self
     }
 }
@@ -328,6 +356,9 @@ impl Form {
     }
 
     fn shown(&self, i: usize) -> bool {
+        if (self.fields[i].hide_if).is_some_and(|(key, value)| self.choice(key) == value) {
+            return false;
+        }
         match &self.fields[i].show_if {
             None => true,
             Some((key, values)) => {
@@ -467,7 +498,7 @@ impl Form {
     pub fn note_of(&self, f: &Field) -> Option<String> {
         match (f.key, self.layout()) {
             ("threads_per_core", Some(layout)) => crate::create::cpus_short(layout),
-            _ => f.note().map(String::from),
+            _ => f.note(),
         }
     }
 
@@ -804,8 +835,9 @@ impl Form {
                     }
                     KeyCode::Char('w') if ctrl => {
                         let b = byte(text, *cursor);
-                        let head = text[..b].trim_end_matches('/');
-                        let cut = head.rfind(['/', ' ']).map(|i| i + 1).unwrap_or(0);
+                        let sep = std::path::is_separator;
+                        let head = text[..b].trim_end_matches(sep);
+                        let cut = head.rfind(|c| sep(c) || c == ' ').map_or(0, |i| i + 1);
                         text.replace_range(cut..b, "");
                         *cursor = text[..cut].chars().count();
                     }
@@ -1559,8 +1591,9 @@ mod tests {
         assert_eq!(text("'/nowhere/a b'"), "'/nowhere/a b'");
         #[cfg(unix)]
         {
-            assert_eq!(text(&format!("'{file}'")), file);
-            assert_eq!(text(&file.replace(' ', "\\ ")), file);
+            assert_eq!(text(&crate::testenv::sh(&d.join("a b.img"))), file);
+            let escaped = file.replace('\'', "\\'").replace(' ', "\\ ");
+            assert_eq!(text(&escaped), file);
             std::fs::write(d.join("'c'"), b"").unwrap();
             let quoted = d.join("'c'").display().to_string();
             assert_eq!(text(&quoted), quoted);
@@ -1600,6 +1633,26 @@ mod tests {
             form.handle_key(KeyEvent::new(KeyCode::Char(c), held));
         }
         assert_eq!(form.text("iso"), r"C:\@");
+    }
+
+    /// Control and W take the last name of a path away and leave the rest, as the host parts its
+    /// paths, and a word of any other text
+    #[test]
+    fn control_w_takes_a_path_s_last_name() {
+        let after = |text: &str| {
+            let mut form = Form::new("t", "save", vec![Field::path("iso", "Image", text, "")]);
+            form.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+            form.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+            form.text("iso")
+        };
+        assert_eq!(after("/vms/mac/disk.img"), "/vms/mac/");
+        assert_eq!(after("/vms/mac/"), "/vms/");
+        assert_eq!(after("two words"), "two");
+        let left = match cfg!(windows) {
+            true => r"C:\vms\",
+            false => "",
+        };
+        assert_eq!(after(r"C:\vms\disk.img"), left);
     }
 
     #[test]

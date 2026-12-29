@@ -607,6 +607,7 @@ fn run(tx: &Sender<Event>, rx: &Receiver<Event>, mut sink: Sink) {
             at_close = None;
         }
         let event = match desk.reads_after() {
+            #[expect(clippy::disallowed_methods, reason = "a person's next word")]
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(t) => rx.recv_timeout(t),
         };
@@ -1418,12 +1419,15 @@ impl Desk {
             host: app.host.os.to_string(),
             version: VERSION.to_string(),
             kinds: (Profile::supported_on(app.host).iter())
-                .map(|p| Kind {
-                    id: p.id(),
-                    label: macos_of(*p),
-                    how: p.describe(app.host).to_string(),
-                    emulated: p.accel(app.host) == "tcg",
-                    why_not: cannot_make(*p, app.host),
+                .map(|p| {
+                    let engine = crate::engine::known(*p, app.host);
+                    Kind {
+                        id: p.id(),
+                        label: macos_of(*p),
+                        how: p.describe_on(app.host, engine.as_deref()),
+                        emulated: crate::engine::emulated(*p, app.host, engine.as_deref()),
+                        why_not: cannot_make(*p, app.host),
+                    }
                 })
                 .collect(),
             vms,

@@ -36,7 +36,11 @@
 //! swapchain ends once the answer says so, the next made over Direct3D. Where the answer could not
 //! be read, as with the screen asleep, the driver is asked again as the screen wakes and as the
 //! window is shown again, gets the keyboard or changes its size. Where that one fails, at its make
-//! or at any frame, it ends too, and the next is over the swapchain again. The window stays through
+//! or at any frame, it ends too, and the next is over the swapchain again. Direct3D's way is for
+//! screens of 60 Hz and less (`reims_vgpu_vulkan::rt_platform::screen_rate`): on a faster one the
+//! window stays with the swapchain, and one that goes to a screen of the other kind, or whose
+//! screen changes its rate, has its presenter end and the next made the other way. The sink is told
+//! of such a change, and only then, or at a new size, is Windows asked. The window stays through
 //! each change, and shows its last frame until the next presenter's first.
 //!
 //! **The wait for the image, then the encode**, so that a frame shows what the guest last presented
@@ -77,27 +81,39 @@
 //! beyond the runs' spread, at 60 and at 120 Hz: 2% of the frames are encoded in it in FIFO at 60
 //! presents a second, and none in the other cases (job 111867).
 //!
+//! **When a frame was drawn and shown** is kept for the display's record of late frames
+//! (`super::late_frames`), once its draw has ended and the driver has told of its showing, where it
+//! does ([`Unsettled`]). Under Wayland the compositor is asked when each present of the swapchain's
+//! shows, for the same record: right before its `vkQueuePresentKHR`, whose commit the ask is for
+//! (`reims_vgpu_window::PresentTimes`), its answers taken at the next frame's.
+//!
 //! **A frame's GPU time** is counted for the host's summary where it counts the window's times
 //! (`reims_vgpu_vulkan::rt_platform::window_times`): a completed handler of the frame's command
 //! buffer, added after its presents' handler and before its commit, hands on its GPU start and
 //! end.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use metal2vulkan_runtime as rt;
 use reims_vgpu_graphics::region::Region;
 use reims_vgpu_vulkan::RtPlatform;
 use reims_vgpu_vulkan::core::platform::Handle;
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
 use reims_vgpu_vulkan::core::trace;
-use reims_vgpu_vulkan::rt_platform::swapchain::RtSwapchain;
+#[cfg(windows)]
+use reims_vgpu_vulkan::rt_platform::screen_rate::ScreenRate;
+use reims_vgpu_vulkan::rt_platform::swapchain::{RtSwapchain, Shown as PresentShown};
 use reims_vgpu_vulkan::rt_platform::window_frames::WindowFrames;
 use reims_vgpu_vulkan::rt_platform::window_times;
 use reims_vgpu_vulkan::swapchain::{Acquired, Present, Refused};
 use reims_vgpu_window::{
-    Drawn, DrawnCursor, DrawnOverlay, FrameSink, ImagePlace, Presenter, VulkanTarget, WindowSystem,
+    Drawn, DrawnCursor, DrawnOverlay, FrameSink, ImagePlace, PresentTimes, Presenter, Screened,
+    VulkanTarget, WindowSystem,
 };
 
+use super::late_frames::{Points, Route};
 use super::sink::{Ahead, ScanoutDraw, Showing};
 use super::{Presented, Shown};
 use crate::entry;
@@ -117,6 +133,8 @@ pub(super) fn sink(
     Some(Arc::new(RtScanoutSink {
         draw: Arc::new(draw),
         routed: AtomicBool::new(false),
+        #[cfg(windows)]
+        screen: Arc::default(),
     }))
 }
 
@@ -127,23 +145,30 @@ pub(super) struct RtScanoutSink {
     draw: Arc<ScanoutDraw<RtPlatform>>,
     /// The route was logged (the module doc).
     routed: AtomicBool,
+    /// The window's screen, by whose rate its frames go through Direct3D or not (the module doc,
+    /// "Windows"); shared with the presenters.
+    #[cfg(windows)]
+    screen: Arc<ScreenRate>,
 }
 
 impl RtScanoutSink {
     /// Logs where the window is composited, against rt's device, once (the module doc).
-    fn log_route(&self, target: &dyn VulkanTarget) {
+    /// Whether the window is composited on rt's device; `None` where that is not known.
+    fn log_route(&self, target: &dyn VulkanTarget) -> Option<bool> {
+        let node = target.compositor_device();
+        let here = node.and_then(|node| self.draw.device.composited_here(node));
         if self.routed.swap(true, Ordering::AcqRel) {
-            return;
+            return here;
         }
-        let Some(node) = target.compositor_device() else {
+        let Some(node) = node else {
             log::info!(
                 "the window system names no GPU the window is composited on: the window presents \
                  from the runtime's GPU"
             );
-            return;
+            return here;
         };
         let (major, minor) = node;
-        match self.draw.device.composited_here(node) {
+        match here {
             Some(true) => log::info!(
                 "the window is composited on DRM node {major}:{minor}, the runtime's GPU: the \
                  window presents from it"
@@ -159,15 +184,33 @@ impl RtScanoutSink {
                  no DRM node: the window presents from the runtime's GPU"
             ),
         }
+        here
     }
 }
 
 impl FrameSink for RtScanoutSink {
     /// On Windows the GPU's driver is asked again how it shows a window, where its last answer
-    /// could not be read (the module doc, "Windows").
+    /// could not be read, and Windows for the rate of the window's screen at the next draw (the
+    /// module doc, "Windows").
     fn shown_again(&self) {
         #[cfg(windows)]
-        reims_vgpu_vulkan::rt_platform::direct_window::asks::again(&self.draw.device);
+        {
+            reims_vgpu_vulkan::rt_platform::direct_window::asks::again(&self.draw.device);
+            self.screen.changed();
+        }
+    }
+
+    /// On Windows the next draw asks which screen the window is on (the module doc, "Windows").
+    fn moved(&self) {
+        #[cfg(windows)]
+        self.screen.moved();
+    }
+
+    /// On Windows the next draw asks for the rate of the window's screen (the module doc,
+    /// "Windows").
+    fn screen_changed(&self) {
+        #[cfg(windows)]
+        self.screen.changed();
     }
 
     /// The window's surface on rt's instance and a swapchain over it on rt's device; none where
@@ -181,16 +224,26 @@ impl FrameSink for RtScanoutSink {
             );
             return Some(Box::new(Lost));
         }
-        self.log_route(target);
-        match frames_over(&self.draw, target) {
+        let here = self.log_route(target);
+        #[cfg(windows)]
+        self.screen.over(target.native_window());
+        match frames_over(self, target) {
             Ok(frames) => Some(Box::new(RtPresenter {
                 draw: Arc::clone(&self.draw),
                 frames,
                 last_present: None,
                 encode_time: 0,
                 showed: None,
+                began: None,
+                unsettled: VecDeque::new(),
+                routed_for: None,
+                here,
+                times: target.present_times(),
+                said: (None, Vec::new()),
                 #[cfg(windows)]
                 asked_at: None,
+                #[cfg(windows)]
+                screen: Arc::clone(&self.screen),
                 #[cfg(target_os = "linux")]
                 direct: target.direct_plane().map(super::direct::DirectRoute::new),
                 #[cfg(target_os = "linux")]
@@ -219,29 +272,26 @@ impl FrameSink for RtScanoutSink {
     }
 }
 
-/// What the frames of the window `target` go to the screen through, on `draw`'s device: the
+/// What the frames of `sink`'s window `target` go to the screen through, on rt's device: the
 /// swapchain of its Vulkan surface, or on Windows, once the GPU's driver is known to copy that
-/// one's presents, Direct3D's. Where Direct3D's is refused, every window of the process is over its
-/// swapchain from then on.
-fn frames_over(
-    draw: &ScanoutDraw<RtPlatform>,
-    target: &dyn VulkanTarget,
-) -> Result<WindowFrames, Refused> {
+/// one's presents, Direct3D's where the rate of the window's screen lets it. Where Direct3D's is
+/// refused, every window of the process is over its swapchain from then on.
+fn frames_over(sink: &RtScanoutSink, target: &dyn VulkanTarget) -> Result<WindowFrames, Refused> {
     #[cfg(windows)]
     {
-        use reims_vgpu_vulkan::rt_platform::direct_window::{DirectWindow, Route, give_up, route};
-        if route() == Route::Direct
+        use reims_vgpu_vulkan::rt_platform::direct_window::{DirectWindow, give_up};
+        if sink.screen.through_direct3d()
             && let Some(window) = target.native_window()
         {
             // SAFETY: the window lives until its render thread, which this is, has dropped the
             // presenter that holds the frames, its only one.
-            match entry::run(|| unsafe { DirectWindow::new(&draw.device, window) }) {
+            match entry::run(|| unsafe { DirectWindow::new(&sink.draw.device, window) }) {
                 Ok(frames) => return Ok(WindowFrames::Direct(Box::new(frames))),
                 Err(why) => give_up(&why),
             }
         }
     }
-    swapchain_over(draw, target).map(|frames| WindowFrames::Swapchain(Box::new(frames)))
+    swapchain_over(&sink.draw, target).map(|frames| WindowFrames::Swapchain(Box::new(frames)))
 }
 
 /// A swapchain over the window's surface `target` makes on the instance of `draw`'s device.
@@ -289,10 +339,27 @@ struct RtPresenter {
     encode_time: u64,
     /// What the display showed in the last frame presented.
     showed: Option<Showing>,
+    /// When the draw began whose image has not come yet, on rt's host clock.
+    began: Option<u64>,
+    /// The frames whose times are not all known yet, the oldest first.
+    unsettled: VecDeque<Unsettled>,
+    /// The guest's display's refresh the late frames' record was last given the route for, and the
+    /// frames since ([`RtPresenter::tell_route`]).
+    routed_for: Option<(u64, u32)>,
+    /// Whether the window is composited on rt's device, where that is known.
+    here: Option<bool>,
+    /// What the compositor says of the presents, where the window system tells; what it said last,
+    /// and whether it was known to tell then.
+    times: Option<Box<dyn PresentTimes>>,
+    said: (Option<bool>, Vec<Screened>),
     /// The drawable's size at the last draw: another has the GPU's driver asked again how it shows
-    /// a window, where its last answer could not be read (the module doc, "Windows").
+    /// a window, where its last answer could not be read, and Windows which screen the window is on
+    /// (the module doc, "Windows").
     #[cfg(windows)]
     asked_at: Option<(u64, u64)>,
+    /// The window's screen, by whose rate its frames go through Direct3D or not.
+    #[cfg(windows)]
+    screen: Arc<ScreenRate>,
     /// The window's direct route, over its plane, where the window system gives one: dropped
     /// with the presenter, before the window goes, as the swapchain is.
     #[cfg(target_os = "linux")]
@@ -301,6 +368,119 @@ struct RtPresenter {
     /// window's own surface has a buffer of the window's size under it.
     #[cfg(target_os = "linux")]
     presented_size: Option<(u64, u64)>,
+}
+
+/// A frame of the guest's the window presented whose times are not all known yet: the GPU has not
+/// finished its draw, or the driver has not told of its showing.
+struct Unsettled {
+    /// Its times so far.
+    points: Points,
+    /// Its present's number in the window's swapchain, where the driver may tell of it.
+    number: Option<u64>,
+    /// The command buffer that drew it; `None` for one shown on the window's plane.
+    drawn: Option<rt::CommandBuffer>,
+}
+
+/// The frames that wait for their times at most: past them the oldest takes the times there are.
+const UNSETTLED: usize = 4;
+
+/// The frames after which the late frames' record is given the route again, as the window may be
+/// on another screen: about a second.
+const ROUTED_EACH: u32 = 64;
+
+impl RtPresenter {
+    /// Gives the late frames' record the window's route, where the guest's display's refresh
+    /// changed or [`ROUTED_EACH`] frames have passed.
+    fn tell_route(&mut self) {
+        let guest = self.draw.refresh();
+        if let Some((told, frames)) = &mut self.routed_for
+            && *told == guest
+            && *frames < ROUTED_EACH
+        {
+            *frames += 1;
+            return;
+        }
+        self.routed_for = Some((guest, 0));
+        let (mode, newest) = self.frames.mode();
+        self.draw.late().route(Route {
+            system: reims_vgpu_window::winsys::opened(),
+            mode,
+            newest,
+            here: self.here,
+            guest,
+            screen: self.draw.screen_refresh(),
+        });
+    }
+
+    /// Tells the display's record of late frames what the compositor said of the window's presents
+    /// since the last frame.
+    fn hear(&mut self) {
+        let Some(times) = &mut self.times else {
+            return;
+        };
+        let (told, said) = &mut self.said;
+        said.clear();
+        times.take(&mut |screened| said.push(screened));
+        let tells = times.tells();
+        if !said.is_empty() || *told != tells {
+            *told = tells;
+            self.draw.late().screened(tells, said);
+        }
+    }
+
+    /// The window showed the guest's present `latest` first in the frame whose other times
+    /// `points` has: it is told to the display's record of late frames once its times are known, as
+    /// are those before it whose times came meanwhile.
+    fn showed_new(
+        &mut self,
+        latest: u64,
+        points: Points,
+        number: Option<u64>,
+        drawn: Option<rt::CommandBuffer>,
+    ) {
+        let Some([first, last]) = self.draw.fresh(latest) else {
+            return;
+        };
+        self.tell_route();
+        if self.times.is_some() {
+            let waited = points.submitted.saturating_sub(last.taken);
+            self.draw.late().asked(latest, waited);
+        }
+        self.unsettled.push_back(Unsettled {
+            points: Points {
+                first,
+                last,
+                ..points
+            },
+            number,
+            drawn,
+        });
+        while let Some(front) = self.unsettled.front_mut() {
+            let ended = front.drawn.as_ref().is_none_or(|drawn| {
+                use rt::CommandBufferStatus::{Completed, Error};
+                matches!(drawn.status(), Completed | Error)
+            });
+            let told = (front.number).map_or(PresentShown::Untold, |n| self.frames.shown(n));
+            let known = ended && told != PresentShown::NotYet;
+            if !known && self.unsettled.len() <= UNSETTLED {
+                return;
+            }
+            let Some(front) = self.unsettled.pop_front() else {
+                return;
+            };
+            let gpu = (front.drawn.as_ref().filter(|_| ended))
+                .map(|drawn| (drawn.gpu_start_time(), drawn.gpu_end_time()))
+                .filter(|&(start, end)| start != 0 && end >= start);
+            self.draw.late().frame(Points {
+                gpu,
+                told: match told {
+                    PresentShown::At(at) => Some(at),
+                    PresentShown::Untold | PresentShown::NotYet => None,
+                },
+                ..front.points
+            });
+        }
+    }
 }
 
 /// How soon the presenter looks again while a frame it gave is still to be shown.
@@ -344,6 +524,27 @@ impl Presenter for RtPresenter {
         cursor: Option<&DrawnCursor>,
         overlay: Option<&DrawnOverlay>,
     ) -> Drawn {
+        // The first try of a draw that found no image in time began it.
+        let began = *self.began.get_or_insert_with(trace::now);
+        let drawn = self.draw_begun(began, drawable, scale, place, cursor, overlay);
+        if drawn != Drawn::Retry {
+            self.began = None;
+        }
+        drawn
+    }
+}
+
+impl RtPresenter {
+    /// [`Presenter::draw`], of a draw that began at `began` of rt's host clock.
+    fn draw_begun(
+        &mut self,
+        began: u64,
+        drawable: (u64, u64),
+        scale: f64,
+        place: ImagePlace,
+        cursor: Option<&DrawnCursor>,
+        overlay: Option<&DrawnOverlay>,
+    ) -> Drawn {
         entry::run(|| {
             self.draw.drawn(drawable, scale);
             #[cfg(target_os = "linux")]
@@ -358,8 +559,21 @@ impl Presenter for RtPresenter {
                     overlay: overlay.is_some(),
                     own_pass: self.presented_size != Some(drawable),
                     here: &here,
+                    showed: std::cell::Cell::default(),
                 };
                 if self.draw.on_plane(route, &frame) == super::direct::Took::Plane {
+                    if let Some(latest) = frame.showed.get() {
+                        let now = trace::now();
+                        let points = Points {
+                            began,
+                            ready: began,
+                            submitted: now,
+                            made: now,
+                            plane: true,
+                            ..Points::default()
+                        };
+                        self.showed_new(latest, points, None, None);
+                    }
                     return Drawn::Presented;
                 }
             }
@@ -369,11 +583,15 @@ impl Presenter for RtPresenter {
                 asks::look(&self.draw.device);
                 if (self.asked_at.replace(drawable)).is_some_and(|before| before != drawable) {
                     asks::again(&self.draw.device);
+                    self.screen.moved();
                 }
-            }
-            if self.frames.outdated() {
-                // The next presenter's frames go another way (the module doc, "Windows").
-                return Drawn::Ended;
+                // A lost device's presenter answers the loss instead, below.
+                if self.frames.outdated(self.screen.through_direct3d())
+                    && !self.draw.device.is_lost()
+                {
+                    // The next presenter's frames go another way (the module doc, "Windows").
+                    return Drawn::Ended;
+                }
             }
             self.frames.set_refresh(self.draw.refresh());
             let early = match self.frames.acquire_deferred(drawable) {
@@ -403,6 +621,7 @@ impl Presenter for RtPresenter {
                 Acquired::Failed => return Drawn::Ended,
                 Acquired::Lost => return Drawn::Lost,
             };
+            let ready = trace::now();
             // A frame encoded ahead and not drawn is dropped once the drawn one is presented: the
             // drop takes time.
             let mut unshown = None;
@@ -446,13 +665,39 @@ impl Presenter for RtPresenter {
                     Drawn::Nothing
                 };
             };
-            let presented = self.frames.present(frame, &command_buffer);
+            let committed = trace::now();
+            self.hear();
+            let (times, mut asked) = (&mut self.times, false);
+            // When the present's commit shows, asked of the compositor right before it.
+            let mut ask = || {
+                asked =
+                    (times.as_mut().zip(latest)).is_some_and(|(times, latest)| times.ask(latest));
+            };
+            let presented = (self.frames).present(frame, &command_buffer, &mut ask);
+            if let Some(times) = &mut self.times
+                && asked
+                && presented != Present::Taken
+            {
+                times.take_back();
+            }
+            let made = trace::now();
             drop(unshown);
             match presented {
                 Present::Taken => {
                     self.showed = showed;
                     if is_surface_redraw(self.last_present, latest) {
                         window_times::redraw();
+                    } else if let Some(latest) = latest {
+                        let call = self.frames.last_present();
+                        let points = Points {
+                            began,
+                            ready,
+                            submitted: call.map_or(committed, |call| call.called),
+                            made: call.map_or(made, |call| call.returned),
+                            ..Points::default()
+                        };
+                        let drawn = command_buffer.rt().clone();
+                        self.showed_new(latest, points, call.map(|call| call.number), Some(drawn));
                     }
                     self.last_present = latest;
                     #[cfg(target_os = "linux")]
@@ -531,6 +776,8 @@ mod tests {
             let sink = RtScanoutSink {
                 draw: Arc::new(draw.expect("the scanout's draw on rt's device")),
                 routed: AtomicBool::new(false),
+                #[cfg(windows)]
+                screen: Arc::default(),
             };
             let window = Counting::default();
             assert!(
@@ -619,7 +866,7 @@ mod tests {
     /// 1280 x 720 of one colour, red 20, green 200 and blue 100, under a white bar of 64 columns
     /// that goes right by 8 a frame. It prints `WINDOW SHOWN` once it shows. On Windows an `f` on
     /// its standard input has the next present through Direct3D fail, and a `d` has the window go
-    /// to Direct3D. Ignored, as it opens a window on the desktop.
+    /// to Direct3D on a screen of 60 Hz or less. Ignored, as it opens a window on the desktop.
     #[test]
     #[ignore = "opens a window on the host's desktop"]
     fn on_vulkan_a_window_stays_up_with_a_moving_picture() {

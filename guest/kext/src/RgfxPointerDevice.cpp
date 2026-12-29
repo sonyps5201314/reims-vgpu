@@ -5,24 +5,21 @@
 #include "RgfxPointerDevice.hpp"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
 
 OSDefineMetaClassAndFinalStructors(RgfxPointerDevice, IOHIDDevice);
 
-#if !RGFX_GUEST_ARM64
 RgfxPointerDevice *RgfxPointerDevice::withProvider(IOService *provider, bool scroller)
-#else
-RgfxPointerDevice *RgfxPointerDevice::withProvider(IOService *provider)
-#endif
 {
 	RgfxPointerDevice *device = OSTypeAlloc(RgfxPointerDevice);
 	if (!device) {
 		IOLog("RgfxPointerDevice: no memory for a pointer device\n");
 		return nullptr;
 	}
+	device->reportLoop = nullptr;
 	device->reportBuffer = nullptr;
-#if !RGFX_GUEST_ARM64
 	device->buttons = 0;
 	device->scroller = scroller;
 	device->rest[0] = device->rest[1] = 0;
@@ -35,41 +32,45 @@ RgfxPointerDevice *RgfxPointerDevice::withProvider(IOService *provider)
 	device->told = {};
 	device->momentumTold = false;
 	device->coasting = {};
-#endif
 	if (!device->init(nullptr)) {
 		IOLog("RgfxPointerDevice: the class's init refused\n");
 		device->release();
 		return nullptr;
 	}
-#if !RGFX_GUEST_ARM64
+	device->reportLoop = IOWorkLoop::workLoop();
+	if (!device->reportLoop) {
+		IOLog("RgfxPointerDevice: no memory for its work loop\n");
+		device->release();
+		return nullptr;
+	}
 	// Told of its event service before macOS's event system is, which reads the curve once
 	// (setCurve).
 	if (scroller)
 		if (OSDictionary *services = serviceMatching("IOHIDEventService"))
 			device->published =
 			    addMatchingNotification(gIOPublishNotification, services, setCurve, device);
-#endif
 	device->reportBuffer =
 	    IOBufferMemoryDescriptor::withCapacity(kRgfxMouseReportBytes, kIODirectionOutIn);
 	if (!device->reportBuffer || !device->attach(provider)) {
 		IOLog("RgfxPointerDevice: %s\n",
 		      device->reportBuffer ? "not attached to the display" : "no memory for its reports");
-#if !RGFX_GUEST_ARM64
 		device->dropEventService();
-#endif
 		device->release();
 		return nullptr;
 	}
 	if (!device->start(provider)) {
 		IOLog("RgfxPointerDevice: IOHIDDevice's start refused\n");
-#if !RGFX_GUEST_ARM64
 		device->dropEventService();
-#endif
 		device->detach(provider);
 		device->release();
 		return nullptr;
 	}
 	return device;
+}
+
+IOWorkLoop *RgfxPointerDevice::getWorkLoop() const
+{
+	return reportLoop;
 }
 
 void RgfxPointerDevice::post(const RgfxMotion &motion)
@@ -81,12 +82,9 @@ void RgfxPointerDevice::post(const RgfxMotion &motion)
 		reportBuffer->setLength(kRgfxMouseReportBytes);
 		handleReport(reportBuffer, kIOHIDReportTypeInput, 0);
 	}
-#if !RGFX_GUEST_ARM64
 	buttons = motion.buttons;
-#endif
 }
 
-#if !RGFX_GUEST_ARM64
 void RgfxPointerDevice::scroll(const RgfxScrolled &scrolled)
 {
 	glideUp.turned(scrolled.notchesUp);
@@ -110,11 +108,9 @@ void RgfxPointerDevice::scrollFine(const RgfxScrolled &scrolled)
 	if (motion.wheel || motion.pan)
 		post(motion);
 }
-#endif
 
 IOReturn RgfxPointerDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 {
-#if !RGFX_GUEST_ARM64
 	IOBufferMemoryDescriptor *buffer =
 	    scroller ? IOBufferMemoryDescriptor::withBytes(kRgfxScrollerReportDescriptor,
 	                                                   sizeof(kRgfxScrollerReportDescriptor),
@@ -122,10 +118,6 @@ IOReturn RgfxPointerDevice::newReportDescriptor(IOMemoryDescriptor **descriptor)
 	             : IOBufferMemoryDescriptor::withBytes(kRgfxMouseReportDescriptor,
 	                                                   sizeof(kRgfxMouseReportDescriptor),
 	                                                   kIODirectionOutIn);
-#else
-	IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(
-	    kRgfxMouseReportDescriptor, sizeof(kRgfxMouseReportDescriptor), kIODirectionOutIn);
-#endif
 	if (!buffer)
 		return kIOReturnNoResources;
 	*descriptor = buffer;
@@ -139,10 +131,8 @@ OSString *RgfxPointerDevice::newManufacturerString() const
 
 OSString *RgfxPointerDevice::newProductString() const
 {
-#if !RGFX_GUEST_ARM64
 	if (scroller)
 		return OSString::withCString("Reims vGPU Scroller");
-#endif
 	return OSString::withCString("Reims vGPU Mouse");
 }
 
@@ -153,10 +143,8 @@ OSNumber *RgfxPointerDevice::newVendorIDNumber() const
 
 OSNumber *RgfxPointerDevice::newProductIDNumber() const
 {
-#if !RGFX_GUEST_ARM64
 	if (scroller)
 		return OSNumber::withNumber(0x5248ULL, 32);
-#endif
 	return OSNumber::withNumber(0x5247ULL, 32);
 }
 
@@ -210,5 +198,9 @@ void RgfxPointerDevice::free()
 		reportBuffer->release();
 		reportBuffer = nullptr;
 	}
+	// The class lets its own hold on the loop go in its free, and the loop's end comes after it.
+	IOWorkLoop *loop = reportLoop;
 	IOHIDDevice::free();
+	if (loop)
+		loop->release();
 }

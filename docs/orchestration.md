@@ -38,10 +38,28 @@ starts none.
   green is pushed with `--checked TIP`, never with a `--skip` that says so: the
   script compares TIP's tree with the one it pushes, after the last rebase, and
   runs the cheap checks again where they differ.
+- **A check runs once on the same files.** `--leg LEG COMMIT` runs one check of
+  a commit ahead of its landing, and a landing takes each check that was green
+  on the same files with the same commands, whichever call ran it, and says
+  whose log it goes by. So a check run early is run through `land.py`, never by
+  a job of one's own that no landing can find.
 - **After the push, GitHub's CI** runs what the landing left to it
   ([development.md](development.md), "CI"). Read its run when it ends. A red one
   is mended forward at once, before the next landing: `--push` refuses while
-  master's newest ended run is red, but with `--fixes-ci`, for the mend.
+  master's newest ended run is red, but with `--fixes-ci`, for the mend. Once
+  the mend has landed, that run stops no push, and nothing waits for the mend's
+  own run: the newest tip's run covers both.
+- **The Windows host's tests run behind the push**, and nothing waits for them, so
+  a red one is easily missed. The landing keeps a record that it owes them until
+  they end green. The next push is refused while such a run ended red, or never
+  ended, and nobody said why: read it, then name it with `--behind TIP=WHY`, what
+  it found and who mends it. The mend need not be in yet, so it holds nothing up.
+  Each later landing prints the reason, until such a run ends green.
+- **The Windows host's base build renews itself.** A run of those tests at a commit
+  of development leaves its workspace as the base, held for 24 hours, so that the
+  next build compiles only what changed, and any other run holds the base it
+  started from for 24 hours more. A run whose build found none says `THE BUILD
+  STARTED FROM NOTHING` and why in its last line, and took 15 to 45 minutes longer.
 - **The disk is tidied after each push.** `land.py` runs
   `scripts/internal/tidy_disk.py`, which removes what is ours and over: cargo's
   checkouts of metal2vulkan that nothing names, our potluck workspaces whose

@@ -63,6 +63,38 @@ pub(crate) fn leave_with(vm: &Vm, memory: &str) {
     write_record(&dir.join(RECORD), &record).unwrap();
 }
 
+/// [`leave_with`], on a QEMU, a copy of `sh`, that ran with `args`, which a script beside it, holding
+/// `script`, started.
+#[cfg(target_os = "linux")]
+pub(crate) fn leave_started_by(vm: &Vm, script: &str, args: &[String]) {
+    leave_with(vm, "open");
+    let bin = vm.dir.join(QEMU).join("build/bin");
+    let mut r = read(vm).unwrap();
+    r.program = sh_as_qemu(&bin);
+    let script = format!("#!/bin/sh\n{script}\n");
+    r.script = Some(crate::testenv::program(&bin.join("start"), &script));
+    r.args = args.to_vec();
+    write_record(&vm.dir.join(DIR).join(RECORD), &r).unwrap();
+}
+
+/// A copy of `sh` as `bin`'s QEMU, in the place of what is there, by its real path. A child makes it
+/// ([`crate::testenv::program`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn sh_as_qemu(bin: &Path) -> PathBuf {
+    let qemu = std::fs::canonicalize(bin).unwrap().join("qemu");
+    let mut install = std::process::Command::new("install");
+    install.args(["-m", "755", "/bin/sh"]).arg(&qemu);
+    assert!(install.status().unwrap().success());
+    qemu
+}
+
+/// The script that process `pid` notes started it.
+#[cfg(target_os = "linux")]
+pub(crate) fn noted_script(pid: i32) -> Option<String> {
+    let (exe, _) = running_command(pid).unwrap();
+    script_of(pid, &exe).map(|s| s.into_string().unwrap())
+}
+
 /// What the state of the suspended `vm` holds, whole as its start finds it, which uses it up.
 pub(crate) fn use_up(vm: &Vm) -> Result<String> {
     let saved = open(vm)?;
@@ -92,6 +124,7 @@ fn record(vm: &Vm) -> Record {
         version: RECORD_VERSION,
         suspended: "2026-12-22 03:00:00".into(),
         program: vm.dir.join("disk.img"),
+        script: None,
         args: ["-cpu", "Skylake,+invtsc", "-nographic"]
             .map(String::from)
             .to_vec(),
@@ -115,6 +148,9 @@ struct Fake {
     loads: Arc<Mutex<Option<JoinHandle<Vec<u8>>>>>,
 }
 
+/// The answer to a `cont` at which the fake lets the guest run and ends, as a QEMU that crashes.
+const ENDS_RUNNING: &str = "ends";
+
 impl Fake {
     fn new(
         tag: &str,
@@ -137,6 +173,10 @@ impl Fake {
                 let command = v["execute"].as_str().unwrap();
                 log.lock().unwrap().push(command.to_string());
                 let answer = answer(command, &v["arguments"]).unwrap_or(Ok(json!({})));
+                if answer.as_ref().is_err_and(|e| e == ENDS_RUNNING) {
+                    let _ = conn.write_all(b"{\"event\": \"RESUME\"}\n");
+                    return;
+                }
                 let at = v["arguments"]["uri"].as_str();
                 match (at.and_then(|u| u.strip_prefix("unix:")), command) {
                     (Some(at), "migrate") if answer.is_ok() => {
@@ -206,8 +246,10 @@ fn suspended_with(env: &Env, tag: &str, status: Value, more: &[String]) -> (Vm, 
             {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode(&part.join(STATE)), 0o600);
-                assert_eq!(mode(&part), 0o700);
+                if crate::testenv::keeps_modes(&part) {
+                    assert_eq!(mode(&part.join(STATE)), 0o600);
+                    assert_eq!(mode(&part), 0o700);
+                }
                 assert_eq!(mode(socket.parent().unwrap()) & 0o022, 0);
             }
             None
@@ -267,7 +309,7 @@ fn a_suspend_leaves_a_whole_state_that_a_start_takes() {
         ]
     );
     #[cfg(unix)]
-    {
+    if crate::testenv::keeps_modes(&vm.dir) {
         use std::os::unix::fs::PermissionsExt;
         let m = std::fs::metadata(vm.dir.join(DIR).join(RECORD)).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
@@ -285,14 +327,20 @@ fn a_saved_qemu_runs_on_and_uses_its_state_up() {
         let (dir, used) = (vm.dir.join(DIR), vm.dir.join(USED));
         let there = (dir.clone(), used.clone());
         let fake = Fake::new("sus-runs-on", move |command, _| {
-            assert_eq!(command == "cont", !there.0.exists() && there.1.exists());
+            let used = !there.0.exists() && there.1.exists();
+            assert_eq!(command != "qmp_capabilities", used);
             let refused = command == "cont" && !runs;
             refused.then(|| Err("Permission denied".to_string()))
         });
         let ran = run_from(&dir, &vm, &mut fake.connect());
         assert_eq!(ran.is_ok(), runs, "{ran:?}");
         assert_eq!((saved(&vm), used.exists()), (!runs, runs));
-        assert_eq!(fake.said(), ["cont"]);
+        let said: &[_] = if runs {
+            &["cont"]
+        } else {
+            &["cont", "query-status"]
+        };
+        assert_eq!(fake.said(), said);
     }
 }
 
@@ -371,9 +419,126 @@ fn a_failed_save_whose_guest_does_not_run_on_says_the_way_on() {
     }
 }
 
+/// A file an argument names by its whole path is found as the host writes one, its commas doubled, and
+/// one from the directory QEMU runs in is not
+#[test]
+fn a_file_is_named_from_the_hosts_root() {
+    let named = |value: &str| file_named(&format!("if=none,file={value},format=raw"), "file");
+    let at = |path: &str| Some(PathBuf::from(path));
+    assert_eq!(named("/vms/a,,b/disk.img"), at("/vms/a,b/disk.img"));
+    for relative in ["disk.img", "vms/disk.img", ""] {
+        assert_eq!(named(relative), None, "{relative}");
+    }
+    if cfg!(windows) {
+        for whole in [
+            r"C:\vms\disk.img",
+            "C:/vms/disk.img",
+            r"\\?\C:\vms\disk.img",
+            r"\\nas\vms\disk.img",
+        ] {
+            assert_eq!(named(whole), at(whole));
+        }
+        assert_eq!(named(r"C:\vms\a,,b.img"), at(r"C:\vms\a,b.img"));
+        assert_eq!(named("C:disk.img"), None);
+    }
+}
+
+/// The VMs a user can have, each in a directory of its own with the files that kind has, and what its
+/// QEMU runs on: an x86-64 one, macOS's or a Linux's, whose files are the same; an arm64 one that
+/// reims-ctl restored; one from another app, whose macOS needs no patches of ours; and one whose
+/// restored auxiliary storage is gone, as QEMU never reads it once it has its copy
+fn each_kind(env: &Env) -> Vec<(&'static str, Vm, Vec<String>)> {
+    let x86 = vm(env);
+    let args = [&x86.disk(), &x86.dir.join("opencore.qcow2")]
+        .map(|f| format!("file={},if=none", escaped(f)));
+    let mut kinds = vec![("x86-64", x86, args.to_vec())];
+    let arm64 = crate::snapshot::tests::arm64_vm(env);
+    for (kind, files) in [
+        ("restored", &["aux.img", "config.cpio"][..]),
+        ("another app's", &["aux.img"]),
+        ("without its aux.img", &[]),
+    ] {
+        let mut vm = arm64.clone();
+        vm.dir = env.root.join(kind);
+        std::fs::create_dir_all(&vm.dir).unwrap();
+        let (bios, bundle) = (vm.dir.join("ambrosia.bin"), vm.dir.join("bundle.cpio"));
+        let had = files.iter().map(|f| vm.dir.join(f));
+        for f in had.chain([vm.disk(), vm.aux_trimmed(), bios.clone(), bundle.clone()]) {
+            std::fs::write(f, "a file").unwrap();
+        }
+        let args = [
+            BIOS.into(),
+            bios.to_str().unwrap().to_owned(),
+            format!("loader,file={},force-raw=on", escaped(&bundle)),
+            format!("file={},if=pflash,format=raw", escaped(&vm.aux_trimmed())),
+            format!("file={},if=none", escaped(&vm.disk())),
+        ];
+        kinds.push((kind, vm, args.to_vec()));
+    }
+    kinds
+}
+
+/// Every kind of VM is saved whole and read back; and where a file is missing that its start would
+/// need, or QEMU could write its memory nowhere, that is refused while the guest still runs: QEMU is
+/// not told to stop it, and no minutes of a save are thrown away
+#[test]
+fn what_would_throw_a_save_away_is_refused_before_the_guest_stops() {
+    let env = Env::new("suspend-kinds");
+    let tries = |vm: &Vm, args: &[String]| {
+        let fake = Fake::new("sus-kinds", |command, _| {
+            (command == "query-migrate").then(|| Ok(json!({ "status": "completed" })))
+        });
+        let mut record = record(vm);
+        record.program = vm.disk();
+        record.args = args.to_vec();
+        let mut told = Vec::new();
+        let tell = &mut |line: &str| told.push(line.to_owned());
+        let answer = save(&mut fake.connect(), vm, record, tell, &GO, &|| false);
+        (
+            answer.map_err(|e| format!("{e:#}")),
+            fake.said.lock().unwrap().split_off(1),
+            told,
+        )
+    };
+    for (kind, vm, args) in each_kind(&env) {
+        let named = files_named(&args);
+        assert!(named.len() >= 2, "{kind}");
+        for f in &named {
+            let aside = f.with_extension("aside");
+            std::fs::rename(f, &aside).unwrap();
+            let (answer, said, told) = tries(&vm, &args);
+            let why = answer.unwrap_err();
+            assert!(
+                why.starts_with("t was not suspended, and runs on: "),
+                "{kind}: {why}"
+            );
+            assert_eq!(said, Vec::<String>::new(), "{kind}: {}", f.display());
+            assert_eq!(told, Vec::<String>::new(), "{kind}: {}", f.display());
+            assert!(!vm.dir.join(PART).exists() && !saved(&vm), "{kind}");
+            std::fs::rename(&aside, f).unwrap();
+        }
+        let (answer, said, told) = tries(&vm, &args);
+        assert_eq!(answer, Ok(()), "{kind}");
+        assert_eq!(told[0], SAVING, "{kind}");
+        assert_eq!(said.first().map(String::as_str), Some("stop"), "{kind}");
+        let held = open(&vm).unwrap().record.files;
+        // Nor does what QEMU never reads keep it from coming back.
+        if vm.config.vmapple.is_some() {
+            assert_eq!(
+                held.len(),
+                2,
+                "{kind}: its disk and its auxiliary storage's copy"
+            );
+            std::fs::write(vm.ambrosia_config(), "another").unwrap();
+            open(&vm).unwrap();
+        }
+    }
+}
+
 /// What QEMU or its graphics device would refuse as a save begins is refused before anything of
 /// it: no command changes the VM. A QEMU whose device lacks the property is from before an update,
-/// and the way out is told; one without the device goes on to the save
+/// and the way out is told; one with vmware-svga in its place can't be suspended, and one without
+/// the device goes on to the save
 #[test]
 fn a_refusal_known_before_the_save_changes_nothing() {
     let asked = |tag: &str, blocked: Value, device: Result<Value, String>| {
@@ -415,6 +580,15 @@ fn a_refusal_known_before_the_save_changes_nothing() {
         Err(
             "t was not suspended, and runs on: its reims-vgpu is from before an update, and can't \
              save it. Shut macOS down in it once and start it again, then suspend it"
+                .to_owned()
+        )
+    );
+    let svga = Err("Property 'vmware-svga.snapshot-refusal' not found".to_owned());
+    assert_eq!(
+        asked("sus-now-svga", json!({}), svga),
+        Err(
+            "t was not suspended, and runs on: its graphics are vmware-svga, and only a VM with \
+             reims-vgpu's can be suspended"
                 .to_owned()
         )
     );
@@ -502,6 +676,141 @@ fn a_load_that_fails_at_any_step_leaves_every_file_as_it_was() {
         assert_eq!(ran, step == "cont", "{step}: asked to run");
         assert!(files_of(&vm.dir) == was, "{step}");
     }
+}
+
+/// A save ends in one of two ways, whichever one step of it is refused, or whichever command QEMU
+/// carries out without its answer coming back: the VM is suspended, its state one that a start
+/// takes, or it is not, nothing of the save is left, and the guest runs.
+#[test]
+fn a_save_refused_at_any_step_lets_the_guest_run_on_or_is_whole() {
+    let mut bad = Vec::new();
+    let steps = steps::refused_in_turn(
+        |turn| {
+            let env = Env::new("suspend-refused");
+            let vm = vm(&env);
+            let fake = Fake::new("sus-refused", |command, _| {
+                (command == "query-migrate").then(|| Ok(json!({ "status": "completed" })))
+            });
+            let mut q = fake.connect();
+            let go = AtomicBool::new(false);
+            let answer = turn.run(|| save(&mut q, &vm, record(&vm), &mut |_| {}, &go, &|| false));
+            (env, vm, fake, answer)
+        },
+        |(_env, vm, fake, answer), step| {
+            let said = fake.said();
+            let last = |of: &str| said.iter().rposition(|c| c == of);
+            let runs = last("cont") >= last("stop");
+            let whole = match &answer {
+                Ok(()) => saved(&vm) && !runs && open(&vm).is_ok(),
+                Err(_) => !saved(&vm) && runs,
+            };
+            if !whole || vm.dir.join(PART).exists() {
+                bad.push(format!("{step}: {answer:?}, QEMU was told {said:?}"));
+            }
+        },
+    );
+    assert!(steps.len() > 10, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+
+/// A load ends in one of two ways too: the guest runs, its state used up, or it never ran, and the
+/// VM's every file is as it was, for the next start to try again.
+#[test]
+fn a_load_refused_at_any_step_keeps_the_state_or_uses_it_up() {
+    let mut bad = Vec::new();
+    let steps = steps::refused_in_turn(
+        |turn| {
+            let env = Env::new("suspend-load-refused");
+            let (vm, _, answer) = suspended(&env, "sus-lr", json!({ "status": "completed" }));
+            answer.unwrap();
+            let was = files_of(&vm.dir);
+            let mut runs = false;
+            let fake = Fake::new("sus-lr-load", move |command, _| match command {
+                "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+                "query-status" => Some(Ok(json!({ "running": runs }))),
+                "cont" => {
+                    runs = true;
+                    None
+                }
+                _ => None,
+            });
+            let mut q = fake.connect();
+            let answer = turn.run(|| open(&vm).and_then(|s| s.load_on(&mut q, &vm, &[&GO])));
+            (env, vm, was, fake, answer)
+        },
+        |(_env, vm, was, fake, answer), step| {
+            let said = fake.said();
+            let ran = said.iter().any(|c| c == "cont");
+            let whole = match &answer {
+                Ok(()) => ran && !saved(&vm),
+                Err(_) => !ran && files_of(&vm.dir) == was,
+            };
+            if !whole {
+                bad.push(format!("{step}: {answer:?}, QEMU was told {said:?}"));
+            }
+        },
+    );
+    assert!(steps.len() > 5, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+
+/// A QEMU that ends at its `cont` without an answer has used the state up where it had let the
+/// guest run, whose disks may no longer fit it; the start says that the VM boots next.
+#[test]
+fn a_qemu_that_ends_once_the_guest_ran_has_used_its_state_up() {
+    let env = Env::new("suspend-load-ends");
+    let (vm, _, answer) = suspended(&env, "sus-le", json!({ "status": "completed" }));
+    answer.unwrap();
+    let fake = Fake::new("sus-le-load", |command, _| match command {
+        "query-migrate" => Some(Ok(json!({ "status": "completed" }))),
+        "cont" => Some(Err(ENDS_RUNNING.to_string())),
+        _ => None,
+    });
+    let s = open(&vm).unwrap();
+    let e = s.load_on(&mut fake.connect(), &vm, &[&GO]).unwrap_err();
+    assert!(!saved(&vm), "{e:#}");
+    assert_eq!(
+        kept(&vm, &e),
+        "t came back, and its QEMU ended as it ran on: QMP closed the connection. What was unsaved \
+         in its open apps is lost; reims-ctl start t boots it"
+    );
+}
+
+/// The state of a suspended VM that a snapshot keeps comes back whole, or the VM says that it
+/// can't be brought back: never a state that a start takes for another. Once more, with nothing
+/// refused, it ends as it would have.
+#[test]
+fn a_kept_state_put_back_is_whole_after_any_refused_step() {
+    let mut bad = Vec::new();
+    let steps = steps::refused_in_turn(
+        |turn| {
+            let env = Env::new("suspend-put-in");
+            let vm = vm(&env);
+            leave_with(&vm, "as the snapshot has it");
+            let kept = env.root.join("kept");
+            keep_in(&vm, &kept).unwrap();
+            discard(&vm).unwrap();
+            leave_with(&vm, "as it is now");
+            let answer = turn.run(|| put_in(&vm, &kept).and_then(|()| settle(&vm)));
+            (env, vm, kept, answer)
+        },
+        |(_env, vm, kept, answer), step| {
+            if answer.is_ok() {
+                let memory = use_up(&vm);
+                if !matches!(memory.as_deref(), Ok("as the snapshot has it")) {
+                    bad.push(format!("{step}: put back, {memory:?}"));
+                }
+                return;
+            }
+            let again = put_in(&vm, &kept).and_then(|()| settle(&vm));
+            let memory = again.and_then(|()| use_up(&vm));
+            if !matches!(memory.as_deref(), Ok("as the snapshot has it")) {
+                bad.push(format!("{step}: put back again, {memory:?}"));
+            }
+        },
+    );
+    assert!(steps.len() > 5, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
 }
 
 /// A state of another graphics driver is refused in the device's words, with both ways on: the
@@ -1168,8 +1477,12 @@ fn the_qemu_a_vm_ran_on_is_kept() {
     std::fs::create_dir_all(build.join("share")).unwrap();
     std::fs::write(build.join("bin/qemu"), "qemu").unwrap();
     std::fs::write(build.join("share/code.fd"), "code").unwrap();
-    std::os::unix::fs::symlink("code.fd", build.join("share/link.fd")).unwrap();
-    std::os::unix::fs::symlink(&build, root.join("qemu/current")).unwrap();
+    // It is about the build's links, soft and hard: CI's FAT disk leaves it out.
+    assert!(crate::testenv::links(
+        "code.fd",
+        &build.join("share/link.fd")
+    ));
+    assert!(crate::testenv::links(&build, &root.join("qemu/current")));
     let rom = root.join("ReimsGraphics-1.rom");
     std::fs::write(&rom, "rom").unwrap();
     let args = vec![
@@ -1224,6 +1537,88 @@ fn the_qemu_a_vm_ran_on_is_kept() {
     );
     let again = keep_qemu(&dir, &program, now.clone()).unwrap();
     assert_eq!(again, (program, now));
+}
+
+/// An arm64 VM's firmware and the configuration that firmware reads lie outside QEMU's build, where
+/// an update puts others: both are kept with the QEMU, the command names them there, and a start
+/// refuses a state whose firmware is gone. No start holds them for files the guest writes
+#[test]
+fn an_arm64_vm_s_firmware_is_kept() {
+    let env = Env::new("suspend-firmware");
+    let vm = vm(&env);
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let (exe, bios) = (root.join("qemu"), root.join("ambrosia,1.bin"));
+    let config = root.join("Config-1.cpio");
+    for f in [&exe, &bios, &config] {
+        std::fs::write(f, f.file_name().unwrap().to_str().unwrap()).unwrap();
+    }
+    let args: Vec<String> = [
+        BIOS,
+        bios.to_str().unwrap(),
+        "-device",
+        &format!("loader,file={},addr=0x1,force-raw=on", escaped(&config)),
+        "-device",
+        "virtio-net-pci,netdev=net0,romfile=",
+    ]
+    .map(String::from)
+    .to_vec();
+    let dir = std::fs::canonicalize(&vm.dir).unwrap();
+    let (program, now) = keep_qemu(&dir, &exe, args.clone()).unwrap();
+    assert_eq!(program, exe, "a QEMU the user named stays where it is");
+    let kept = dir.join(QEMU);
+    let (kept_bios, kept_config) = (kept.join("ambrosia,1.bin"), kept.join("Config-1.cpio"));
+    assert_eq!(now[1], kept_bios.to_str().unwrap());
+    let loader = format!(
+        "loader,file={},addr=0x1,force-raw=on",
+        escaped(&kept_config)
+    );
+    assert_eq!((&now[3], &now[5]), (&loader, &args[5]));
+    std::fs::remove_file(&bios).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(std::fs::read(&kept_bios).unwrap(), b"ambrosia,1.bin");
+    assert_eq!(std::fs::read(&kept_config).unwrap(), b"Config-1.cpio");
+    assert!(!super::files_of(&vm, &now).contains(&kept_config));
+
+    let record = Record {
+        program,
+        args: now,
+        ..record(&vm)
+    };
+    record.names_what_is_there().unwrap();
+    std::fs::remove_file(&kept_bios).unwrap();
+    let gone = format!("{:#}", record.names_what_is_there().unwrap_err());
+    assert!(
+        gone.contains("ambrosia,1.bin, is no longer there"),
+        "{gone}"
+    );
+}
+
+/// An x86-64 VM is suspended with KVM and an arm64 one where QEMU emulates its CPU, both on Linux
+/// alone; what else runs a VM's CPU is refused, in the interface as at the command
+#[test]
+fn what_runs_a_vm_s_cpu_decides_whether_it_is_suspended() {
+    use crate::host::{Arch, Os};
+    let env = Env::new("suspend-cpu");
+    let x86 = vm(&env);
+    let mut arm64 = x86.clone();
+    arm64.config.profile = Profile::VmappleArm64;
+    let on = |os, arch| Host { os, arch };
+    let pc = on(Os::Linux, Arch::X86_64);
+    for vm in [&x86, &arm64] {
+        assert_eq!(unsaved_cpu(vm, pc), None);
+        assert_eq!(supported(vm, pc).is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(known_refusal(vm, pc, false), None);
+    }
+    let others = [
+        (&x86, on(Os::Windows, Arch::X86_64), "without KVM"),
+        (&arm64, on(Os::Linux, Arch::Aarch64), "own arm64 CPU"),
+        (&arm64, on(Os::Mac, Arch::Aarch64), "own arm64 CPU"),
+    ];
+    for (vm, host, why) in others {
+        let told = known_refusal(vm, host, false).unwrap();
+        assert!(told.starts_with("t runs ") && told.contains(why), "{told}");
+        assert!(supported(vm, host).is_err());
+    }
 }
 
 /// A suspended VM whose kept QEMU is not the installed one is said to be on the older build, with
@@ -1380,6 +1775,79 @@ fn a_vm_is_suspended_and_brought_back_again_and_again() {
     }
 }
 
+/// A QEMU that a script beside it ran by `exec` is suspended with the script's name, however often:
+/// the way back runs the kept script, which runs the kept QEMU as it ran, once an update has taken
+/// both away. One started with no note, as by an older reims-ctl, or by a program elsewhere, has none
+#[test]
+#[cfg(target_os = "linux")]
+fn a_vm_a_script_started_comes_back_by_the_script() {
+    let env = Env::new("suspend-script");
+    let vm = vm(&env);
+    let kept = std::fs::canonicalize(&vm.dir).unwrap().join(QEMU);
+    let bin = std::fs::canonicalize(&env.root).unwrap().join("1/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // By a link to its build, as the installer's `current` is, where the disk takes one.
+    let current = env.root.join("current");
+    let through = match crate::testenv::links("1", &current) {
+        true => current,
+        false => env.root.join("1"),
+    };
+    let mut exe = sh_as_qemu(&bin);
+    let script = "#!/bin/sh\nexec \"${0%/*}/qemu\" \"$@\"\n";
+    crate::testenv::program(&bin.join("start"), script);
+    let mut program = through.join("bin/start");
+    let elsewhere = env.root.join("start");
+    std::fs::write(&elsewhere, script).unwrap();
+    let pidfile = vm.pidfile().to_str().unwrap().to_owned();
+    let runs = "echo $$ > \"$0\"; while [ -e \"$0\" ]; do sleep 0.1; done";
+    let mut args = vec!["-c".to_owned(), runs.to_owned(), pidfile];
+    let ran = |program: &Path, args: &[String], noted: Option<&Path>| {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).env_remove(STARTED);
+        if let Some(noted) = noted {
+            note_program(&mut cmd, noted);
+        }
+        runtime::writes_its_pid(&mut cmd, &vm.pidfile())
+    };
+    let end = |mut qemu: std::process::Child| {
+        std::fs::remove_file(vm.pidfile()).unwrap();
+        qemu.wait().unwrap();
+    };
+    for noted in [
+        None,
+        Some(&*elsewhere),
+        Some(&*exe),
+        Some(Path::new("qemu")),
+    ] {
+        let qemu = ran(&program, &args, noted);
+        assert_eq!(noted_script(qemu.id() as i32), None, "{noted:?}");
+        end(qemu);
+    }
+    for round in 0..3 {
+        let qemu = ran(&program, &args, Some(&program));
+        let pid = qemu.id() as i32;
+        let (now, with) = running_command(pid).unwrap();
+        assert_eq!(now, exe, "round {round}");
+        let script = script_of(pid, &now);
+        let (qemu_kept, with) = keep_qemu(&vm.dir, &now, with).unwrap();
+        let record = Record {
+            script: script.map(|s| qemu_kept.with_file_name(s)),
+            program: qemu_kept,
+            args: with,
+            ..record(&vm)
+        };
+        end(qemu);
+        let _ = std::fs::remove_dir_all(env.root.join("1"));
+        let dir = vm.dir.join(DIR);
+        let saved = Saved { record, dir };
+        assert_eq!(saved.script(), Some(kept.join("build/bin/start")));
+        (program, exe, args) = (saved.script().unwrap(), saved.program(), saved.args());
+        let back = ran(&program, &args, Some(&program));
+        assert!(saved.runs(back.id() as i32));
+        end(back);
+    }
+}
+
 /// A VM started with its installer still has it once it is ejected, until its next start: the
 /// refusal names the installer and what to do, whether the settings still have it or not.
 #[test]
@@ -1410,11 +1878,20 @@ fn a_suspend_is_refused_without_room_or_with_a_usb_disk() {
     let env = Env::new("suspend-room");
     let mut vm = vm(&env);
     vm.config.memory_mib = 8192;
+    let on = |fs| crate::create::tests::on_file_system(&[(&env.root, fs)]);
+    let exfat = on("exfat");
     assert!(room(&vm, 10 << 30).is_ok());
     let e = format!("{:#}", room(&vm, 9 << 30).unwrap_err());
     assert!(e.contains("can take 10.7 GB on the disk"), "{e}");
     assert!(e.contains("which has 9.7 GB free"), "{e}");
     assert!(room(&vm, (10 << 30) - 1).is_err());
+    // On FAT, which holds no file as large, whatever is free.
+    drop(exfat);
+    let _fat = on("vfat");
+    let e = format!("{:#}", room(&vm, u64::MAX).unwrap_err());
+    let why = "is on a FAT file system (vfat), which holds no file of 4 GB or more, and the memory \
+               of t can take 10.7 GB there: shut it down instead (reims-ctl stop t)";
+    assert!(e.ends_with(why), "{e}");
 
     #[cfg(not(windows))]
     {

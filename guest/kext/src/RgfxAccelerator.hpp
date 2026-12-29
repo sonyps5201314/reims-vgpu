@@ -55,6 +55,7 @@
 #include "RgfxDeferCarry.hpp"
 #include "RgfxDeviceName.hpp"
 #include "RgfxDoorbellPages.hpp"
+#include "RgfxFeatures.hpp"
 #include "RgfxMemorySize.hpp"
 #include "RgfxPoolBlocks.hpp"
 #include "RgfxRegionMapping.hpp"
@@ -91,9 +92,9 @@ enum {
 // the region's write-combined mappings are ordinary memory (RgfxRegionMapping.hpp), SurfaceSeeds,
 // SubmitBatch's publish of a queue's ring, OpenContext's doorbell page, ZeroedBlocks
 // (RgfxBlockZero.hpp), Pool, PoolAddresses and PoolTake's write-combined blocks, which Features
-// leaves out where the device has no pool (poolMemory), PrivateBlocks, ImportAddresses,
-// UnchangingPages, SoleHolderPages, GpuTime, QueueCount and SharedEventTokens. Each bit is set by
-// the change that lands its call.
+// leaves out where the device has no pool (poolMemory), PrivateBlocks, PrivateHolds, PrivateMixes,
+// ImportAddresses, UnchangingPages, SoleHolderPages, GpuTime, QueueCount and SharedEventTokens.
+// Each bit is set by the change that lands its call.
 constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePagesChunked |
                                           kRgfxKextFeatureSubmitBatch |
@@ -109,6 +110,8 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePoolAddresses |
                                           kRgfxKextFeaturePoolBlockWriteCombined |
                                           kRgfxKextFeaturePrivateBlocks |
+                                          kRgfxKextFeaturePrivateHolds |
+                                          kRgfxKextFeaturePrivateMixes |
                                           kRgfxKextFeatureImportAddresses |
                                           kRgfxKextFeatureUnchangingPages |
                                           kRgfxKextFeatureSoleHolderPages |
@@ -279,10 +282,11 @@ struct RgfxSurfacePageCounts;
 RgfxSurfacePageCounts rgfxSurfaceLocksPageCounts(OSObject *surface);
 // Whether `surface` reads fresh, to look at: its seed 0, its pages counted, none of them
 // compressed or paged out, none resident or as many as `listed`, the pages the ask lists of them
-// (rgfxDeferRead, RgfxDeferCarry.hpp; 0 for none), and its memory holding `length` bytes. Racy:
-// the deferral's own read is rgfxSurfaceLocksDefer's. Called holding no lock of the kext's: its
-// count makes a mapping, which may wait milliseconds.
-bool rgfxSurfaceLocksFresh(OSObject *surface, UInt64 length, uint64_t listed);
+// (rgfxDeferRead, RgfxDeferCarry.hpp; 0 for none), and its memory holding `length` bytes. Where it
+// does not, `*wantsList` says whether an ask that lists its resident pages could find it so
+// (rgfxDeferWantsList). Racy: the deferral's own read is rgfxSurfaceLocksDefer's. Called holding no
+// lock of the kext's: its count makes a mapping, which may wait milliseconds.
+bool rgfxSurfaceLocksFresh(OSObject *surface, UInt64 length, uint64_t listed, bool *wantsList);
 // What rgfxSurfaceLocksDefer found.
 enum RgfxDeferAnswer {
 	// No device cache, or no state for it: the block is neither deferred nor cached.
@@ -422,13 +426,14 @@ public:
 	IOReturn givePoolBlock(UInt32 context, UInt64 offset, UInt64 length);
 	// Context `context`'s Private blocks (kRgfxAccelMethodPrivateTake, design.md, "Private
 	// blocks"), where the kext took RGFX_FEATURE_PRIVATE_BLOCKS: takePrivateBlock posts its
-	// PRIVATE_TAKE of `length` bytes and waits for the host's answer however long it takes, the
-	// block's GPU address and length in *gpuAddress and *blockLength. kIOReturnUnsupported where
-	// the kext did not take the feature; kIOReturnBadArgument for 0 bytes or past
-	// RGFX_PRIVATE_TAKE_MAX; kIOReturnNoMemory where the host had no block for it.
+	// PRIVATE_TAKE of `length` bytes, for what it `holds` (RGFX_PRIVATE_HOLDS_*), and waits for the
+	// host's answer however long it takes, the block's GPU address and length in *gpuAddress and
+	// *blockLength, and in *mixes RGFX_PRIVATE_MIXES or 0, as the host answered.
+	// kIOReturnUnsupported where the kext did not take the feature; kIOReturnBadArgument for 0 bytes
+	// or past RGFX_PRIVATE_TAKE_MAX; kIOReturnNoMemory where the host had no block for it.
 	// givePrivateBlock posts the block's PRIVATE_GIVE and returns.
-	IOReturn takePrivateBlock(UInt32 context, UInt64 length, UInt64 *gpuAddress,
-	                          UInt64 *blockLength);
+	IOReturn takePrivateBlock(UInt32 context, UInt64 length, UInt32 holds, UInt64 *gpuAddress,
+	                          UInt64 *blockLength, UInt32 *mixes);
 	IOReturn givePrivateBlock(UInt32 context, UInt64 gpuAddress, UInt64 length);
 	// The region's first `size` bytes from RGFX_DEVICE_INFO_OFFSET (the device info, and the
 	// video caps after it), mapped read-only into the kernel: the map, which the caller
@@ -622,7 +627,9 @@ public:
 	// back before the block can go to anyone else.
 	// A block in place made for an ask with `surfaceId` and `cacheable` is cached where the
 	// device has RGFX_FEATURE_SURFACE_CACHE, its surface laid out as `layout` says
-	// (kRgfxAccelMethodSurfaceBlock).
+	// (kRgfxAccelMethodSurfaceBlock). An asker that `lists`, where `resident` is null, is answered
+	// kRgfxReturnListResident, holding nothing, where a deferral could carry the surface's few
+	// resident pages (rgfxDeferWantsList).
 	struct SurfaceBlock {
 		UInt64 offset;
 		UInt64 size;
@@ -634,7 +641,8 @@ public:
 	                             UInt64 address, UInt64 length, UInt64 size, bool inPlace,
 	                             uint32_t surfaceId, bool cacheable,
 	                             const RgfxSurfacePagesLayout *layout,
-	                             const RgfxSurfaceResident *resident, SurfaceBlock *block);
+	                             const RgfxSurfaceResident *resident, bool lists,
+	                             SurfaceBlock *block);
 	// A dormant block's surface asked it to go (RgfxAcceleratorLocks.cpp): the release thread
 	// lets it go (RgfxAcceleratorContexts.cpp). From any thread holding no lock of the kext's, the
 	// device caches' control function among them, under IOSurface's lock: it takes no lock (the
@@ -705,8 +713,11 @@ public:
 	// `tail` (rgfxQueueTail: the RGFX_QUEUE_* flags sent and the queue's count) follows the
 	// QUEUE_CREATE where it holds a flag; with none, the message has no tail.
 	UInt32 openQueue(const RgfxQueueCreate &create, const RgfxQueueCreateFlags &tail);
-	// The device's feature word (kRgfxAccelMethodFeatures), read from its registers.
+	// The device's feature word (kRgfxAccelMethodFeatures): the copy kept as the first context
+	// opened (RgfxFeatureWordCopy), read from its registers before.
 	uint64_t featureWord() const;
+	// The VM was suspended and has come back: the copy, where one is kept, is read again.
+	void resumedOnHost();
 	// Feature bits 64 to 95 the framebuffer took (DRIVER_FEATURES_EXT), read from the register.
 	uint32_t featureExtTaken() const;
 	// tell of object `objId`'s OBJECT_DESTROY, a queue's among them.
@@ -789,6 +800,9 @@ private:
 	                     OSDictionary *properties, IOUserClient **handler);
 	UInt32 readRegister(UInt32 offset) const;
 	void writeRegister(UInt32 offset, UInt32 value);
+	// The feature word read from the device's registers, and its copy (featureWord).
+	uint64_t readFeatureWord() const;
+	RgfxFeatureWordCopy featureCopy;
 	// Starts the bundle's check (settleBundle); false where it cannot.
 	bool watchBundle();
 	// Tells the host, once a boot, what the settling connection found of the bundle (GUEST_BUNDLE,

@@ -571,7 +571,8 @@ impl<T: Send + Sync + 'static, V: ImportVariant> DeviceImports<T, V> {
         let mut evicted = Vec::new();
         let watch = {
             let mut state = self.shared.state.lock();
-            while state.entries.len() >= self.capacity {
+            // One that another thread made meanwhile is replaced, and none goes for it.
+            while !state.entries.contains_key(&key) && state.entries.len() >= self.capacity {
                 let Some(oldest) = (state.entries.iter())
                     .min_by_key(|(_, (_, used))| *used)
                     .map(|(key, _)| *key)
@@ -585,7 +586,7 @@ impl<T: Send + Sync + 'static, V: ImportVariant> DeviceImports<T, V> {
             }
             state.uses += 1;
             let uses = state.uses;
-            // Another thread made one meanwhile: it goes with the evicted.
+            // The other thread's goes with the evicted.
             if let Some((made, _)) = state.entries.insert(key, (Arc::clone(&import), uses)) {
                 evicted.push(made);
             }

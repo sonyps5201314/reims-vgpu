@@ -46,6 +46,27 @@ pub type ViewImports<P> = Arc<
 /// over the view at that address goes, and its [`KnownSwitch`].
 pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
 
+/// A platform's direct zero-remap import of a pages block's host RAM runs (`(ptr, len)` per
+/// contiguous run) as a Shared copy block it knows ([`ApiPlatform::view_run_imports`]), avoiding
+/// host VM remapping and teardown TLB shootdowns for views that are imported as copies.
+pub type ViewRunImports<P> = Arc<
+    dyn Fn(
+            &<P as Platform>::Device,
+            &[(HostPtr, u64)],
+            u64,
+            PagesAccess,
+            Box<dyn FnOnce() + Send>,
+        ) -> Option<ViewRunImport>
+        + Send
+        + Sync,
+>;
+
+/// A pages block's scattered host RAM runs imported as a block the platform knows
+/// ([`ViewRunImports`]): the import's GPU address, the contiguous Shared copy host address keyed
+/// in `KnownBlocks` for pinned `BUFFER_OVER_PAGES` buffers, what forgets the block, and its
+/// [`KnownSwitch`].
+pub type ViewRunImport = (u64, HostPtr, Box<dyn FnOnce() + Send>, KnownSwitch);
+
 /// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
 /// known and not, the import kept either way: `false` forgets the block for now, so no buffer
 /// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
@@ -335,16 +356,46 @@ pub trait ApiPlatform: Platform {
         None
     }
 
+    /// Optional direct zero-remap import path ([`ViewRunImports`]) that copies guest RAM runs
+    /// directly into a known Shared copy block without remapping host virtual memory. Used for
+    /// read-only and unchanging pages blocks, which the Vulkan platform always imports as copies.
+    fn view_run_imports(&self) -> Option<ViewRunImports<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Whether an import of host memory ([`Self::view_imports`]) may write bytes of its pages back
     /// as it found them while it is made, so that a write of the guest's meanwhile is lost: a
     /// graphics device on such a platform answers a pages block's `SURFACE_PAGES` once its view's
     /// import is made, not before (it offers no `IMPORT_ADDRESSES_LATER`), and a `SET_SCANOUT`
-    /// once the scanout's pages are imported (`graphics::sink`, "The import"); and it waits before
-    /// a pages block's import for the GPU work that may write the pages through an earlier one, which
-    /// the import undoes too (`graphics::decode::surface_pages`, "An import over pages imported
-    /// already"). False by default.
+    /// once the scanout's pages are imported (`graphics::sink`, "The import"); it imports each
+    /// block of the region once while someone holds it (`graphics::decode::region_stretch`,
+    /// "Blocks"); and it waits before a pages block's import for the GPU work that may write the
+    /// pages through an earlier one, which the import undoes too
+    /// (`graphics::decode::surface_pages`, "An import over pages imported already"). False by
+    /// default.
     fn imports_write_pages(&self) -> bool {
         false
+    }
+
+    /// Whether `device` takes the page of host memory at `at` by its address, so that a make in
+    /// place over an import of it may copy the bytes out and back, where the GPU shares the CPU's
+    /// memory. A graphics device asks it of the guest's RAM and of its region, and offers no
+    /// `SURFACE_HOLD` where neither is taken so: no make of its copies bytes, and the guest would
+    /// wait for each make for nothing. True by default.
+    ///
+    /// # Safety
+    /// The page is mapped, readable and writable, until `then` runs or drops.
+    unsafe fn takes_pointer(
+        &self,
+        device: &Self::Device,
+        at: HostPtr,
+        then: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        let _ = (device, at, then);
+        true
     }
 
     /// Lets go of the GPU devices the platform keeps for the process, once nothing beyond its own
@@ -433,6 +484,17 @@ mod fake {
         /// Whether a fake process's imports may write their pages on this thread
         /// (`fake_imports_write_pages`, in tests).
         static IMPORTS_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What fake processes' devices answer on this thread of the pages they are next asked to
+        /// take by their address, in order (`fake_takes_pointers`, in tests), and yes past them.
+        static TAKES_POINTERS: std::cell::RefCell<std::collections::VecDeque<bool>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    /// Has fake processes' devices answer `takes`, on this thread, of the pages they are next asked
+    /// to take by their address, in order ([`ApiPlatform::takes_pointer`]).
+    #[cfg(test)]
+    pub(crate) fn fake_takes_pointers(takes: &[bool]) {
+        TAKES_POINTERS.with(|held| *held.borrow_mut() = takes.iter().copied().collect());
     }
 
     /// Has fake processes answer on this thread, from now on, that their imports may write their
@@ -533,6 +595,16 @@ mod fake {
             IMPORTS_WRITE.with(std::cell::Cell::get)
         }
 
+        /// Where a test said so on this thread (`fake_takes_pointers`, in tests).
+        unsafe fn takes_pointer(
+            &self,
+            _device: &<Self as Platform>::Device,
+            _at: HostPtr,
+            _then: Box<dyn FnOnce() + Send>,
+        ) -> bool {
+            TAKES_POINTERS.with(|takes| takes.borrow_mut().pop_front().unwrap_or(true))
+        }
+
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
             DEVICE_ASKED.with(|asked| asked.set(true));
             match registry_id {
@@ -621,7 +693,7 @@ pub(crate) use fake::fake_exported_plane;
 #[cfg(test)]
 pub(crate) use fake::{
     FAKE_MEMORY_ROOM, fake_block_source, fake_host_memory_limits, fake_imports_write_pages,
-    fake_view_imports,
+    fake_takes_pointers, fake_view_imports,
 };
 
 #[cfg(test)]

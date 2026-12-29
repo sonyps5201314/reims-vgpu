@@ -1,5 +1,9 @@
 //! The checks of compute: loads after the shader's own stores, threadgroup memory, atomics,
-//! dispatches that read what the one before them wrote, and SIMD-group matrices.
+//! dispatches that read what the one before them wrote, SIMD-group matrices, and a store that a
+//! driver's compiler loses.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
@@ -24,6 +28,7 @@ pub(super) fn checks() -> Vec<Check> {
         Check::new("compute-atomics", atomics),
         Check::new("compute-dispatch-order", dispatch_order),
         Check::new("compute-matrices", matrices),
+        Check::new("compute-store-after-branches", store_after_branches),
     ]
 }
 
@@ -172,6 +177,93 @@ fn dispatch_order(gpu: &Gpu) -> Answer {
     Ok(reads)
 }
 
+/// A store of a word that one of the kernel's branches works out: one a thread, and one in each of
+/// four trips of a loop. The compiler of NVIDIA's Linux driver 620.85.02 loses it on a Turing GPU
+/// where a path of the module reads a variable that no store of the path's came before: of 4096 words
+/// it left 4032 unwritten where a thread stores one, and 3968 in the loop, while the branch mixed the
+/// place's bits, and none where the word was a colour (measured). metal2vulkan starts each such
+/// variable at 0, in a loop's every trip. A compiler may lose the one and keep the other.
+fn store_after_branches(gpu: &Gpu) -> Answer {
+    const MIXED: u32 = 3;
+    const COLORS: u32 = 0;
+    let texel = |kind: u32, (x, y): (u32, u32)| {
+        if kind == MIXED {
+            (x.wrapping_mul(0x9e37_79b1) ^ y).wrapping_mul(0x85eb_ca77)
+        } else {
+            0xff00_0000 | ((x ^ y) & 255) << 16 | ((y * 5) & 255) << 8 | ((x * 3) & 255)
+        }
+    };
+    let mut reads = Vec::new();
+    for (way, kernel, side, kind) in [
+        ("mixed bits", "store_after_branches", 64, MIXED),
+        ("colours", "store_after_branches", 64, COLORS),
+        (
+            "mixed bits in a loop",
+            "store_after_branches_in_a_loop",
+            32,
+            MIXED,
+        ),
+        (
+            "colours in a loop",
+            "store_after_branches_in_a_loop",
+            32,
+            COLORS,
+        ),
+    ] {
+        let threads = (0..side * side).map(|i| (i % side, i / side));
+        let expected: Vec<u32> = if side == 64 {
+            threads.map(|at| texel(kind, at)).collect()
+        } else {
+            // Each trip stores at the place the one before it left, every place once a trip.
+            let mut words = BTreeMap::new();
+            for (mut x, mut y) in threads {
+                for trip in 0..4 {
+                    let place = ((31 - y) * 32 + 31 - x) * 4 + trip;
+                    words.insert(place, texel(kind, (x, y)));
+                    (x, y) = ((y + trip) & 31, (x + trip) & 31);
+                }
+            }
+            words.into_values().collect()
+        };
+        let output = gpu.words(&vec![OLD; expected.len()])?;
+        let of = gpu.words(&[side, kind])?;
+        let bound = Bound {
+            buffers: &[(0, &output), (1, &of)],
+            ..Bound::default()
+        };
+        let threads = MtlSize::new(u64::from(side), u64::from(side), 1);
+        gpu.run_kernel(kernel, &bound, (threads, MtlSize::new(16, 16, 1)))?;
+        let got = gpu.read(&output, expected.len());
+        reads.push(stored(way, expected, got));
+    }
+    Ok(reads)
+}
+
+/// What the line says of `got`, words that held [`OLD`] before a kernel was to store `expected`
+/// there: a word that still holds it was not written, which is another fault than a wrong one.
+fn stored(way: &str, expected: Vec<u32>, got: Vec<u32>) -> Read {
+    let wrong = || {
+        (0..)
+            .zip(expected.iter().zip(&got))
+            .filter(|(_, (e, g))| e != g)
+    };
+    let unwritten = || wrong().filter(|&(_, (_, &got))| got == OLD);
+    let first: Option<(usize, _)> = unwritten().next();
+    let Some((first, _)) = first else {
+        return Read::new(way, expected, got);
+    };
+    let count = unwritten().count();
+    let mut said = format!(
+        "{count} of {} words not written, first at {first}",
+        expected.len()
+    );
+    let others = wrong().count() - count;
+    if others != 0 {
+        let _ = write!(said, ", and {others} wrong");
+    }
+    Read::none(way, NoWords::Wrong(said))
+}
+
 /// `a * b + c` of 8 by 8 matrices of small whole numbers, by SIMD-group matrices.
 fn matrices(gpu: &Gpu) -> Answer {
     const SIDE: usize = 8;
@@ -217,4 +309,26 @@ fn matrices(gpu: &Gpu) -> Answer {
     gpu.run_kernel("simdgroup_matrices", &bound, (row(64), row(64)))?;
     let got = gpu.read(&output, expected.len());
     Ok(vec![Read::new("", expected, got)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::verdict;
+    use super::*;
+
+    /// A word the kernel never wrote is told from one it wrote wrong.
+    #[test]
+    fn a_store_that_was_lost_is_told_from_a_wrong_one() {
+        let said = |got: [u32; 4]| verdict(&[stored("a", vec![1, 2, 3, 4], got.to_vec())]);
+        assert_eq!(said([1, 2, 3, 4]), "right");
+        assert_eq!(
+            said([1, OLD, OLD, 4]),
+            "wrong: a: 2 of 4 words not written, first at 1"
+        );
+        assert_eq!(
+            said([1, 7, OLD, 4]),
+            "wrong: a: 1 of 4 words not written, first at 2, and 1 wrong"
+        );
+        assert!(said([1, 7, 3, 4]).starts_with("wrong: a: 1 of 4 words, first at 1: "));
+    }
 }

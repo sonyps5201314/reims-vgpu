@@ -369,6 +369,7 @@ fn parse_mountinfo(text: &str, stat: impl Fn(&Path) -> Option<Dev>) -> Vec<(Opti
             let point = PathBuf::from(unescape(f.get(4)?));
             let source = unescape(f.get(sep + 2)?);
             let own = parse_dev(f.get(2)?).filter(|d| d.0 != 0);
+            // `/` alone: Linux's mounts.
             let dev = if source.starts_with('/') {
                 stat(Path::new(&source)).or(own)
             } else {
@@ -798,7 +799,7 @@ pub fn check_start(vm: &Vm, host: Host) -> Result<()> {
         if claimed(&c.path) {
             let whether = format!("another VM runs on {}", c.path.display());
             let dev = block_dev(&c.path);
-            let other = crate::runtime::other_using(Some(vm.name()), &whether, |o| {
+            let other = crate::runtime::other_using(Some(&vm.dir), &whether, |o| {
                 let mut theirs = o.config.host_disks.iter();
                 theirs.any(|t| block_dev(&t.path) == dev) && crate::runtime::running(o)
             })?;

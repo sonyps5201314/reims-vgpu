@@ -47,6 +47,10 @@ again. Downloads are kept for your next VM, in `~/.local/share/reims-ctl/install
 (delete them there to get the space back, once your VMs' installers are ejected), and an
 interrupted one picks up where it stopped.
 
+An x86-64 VM's installer downloads over four connections, and goes on with the others where your
+network refuses some of them. On Windows it uses the proxy set in Windows, if that is one address
+for all protocols; a setup script is not read.
+
 ### From a disk that has macOS
 
 `--disk` uses a disk that already has macOS on it, copied or in place. The copy is instant where the
@@ -81,6 +85,35 @@ longer on an x86-64 host), then restarts the VM on its own to finish it. Keep
 `reims-ctl start` (or the interface) open until then; if it's closed first, `reims-ctl start`
 finishes the VM the next time.
 
+### From a VM you have in UTM
+
+A VM that UTM or another app runs on Apple's Virtualization framework becomes an Apple silicon VM
+here with its macOS, apps and files. Give its folder as the disk:
+
+```sh
+reims-ctl create mac --disk ~/VMs/Mac.utm
+```
+
+The interface's Create form has it too, as "A VM I have in UTM or a similar app". In UTM, "Show in
+Finder" in the VM's menu shows where Mac.utm is. For another app, give a folder with the VM's three
+files, named `Disk.img`, `AuxiliaryStorage` and `MachineIdentifier`.
+
+First shut its macOS down from its Apple menu; a VM that is running or suspended is refused, and so is
+one that UTM keeps snapshots of. It needs macOS 14 or later, with FileVault off. reims-ctl also
+refuses a macOS that its display driver doesn't know yet, and names those it knows.
+
+Your VM in UTM is only read. The new one has copies of its files. A raw disk takes no time and next to
+no space where both VMs are on one APFS, btrfs or XFS disk. Elsewhere, and where the disk is in ASIF,
+Apple's sparse format, which UTM 4.7 and later give a new VM on macOS 26 and later, what is on it is
+copied in full. To macOS the two are one Mac, so don't run both at once with the same Apple Account.
+
+To move such a VM to a newer macOS, update it in UTM and make a new VM of it, as `reims-ctl upgrade`
+doesn't take it yet.
+
+What we have tried is a VM with macOS 26.6.2 that Apple's framework had installed, in a folder like
+UTM's. We have not yet tried a VM made in UTM itself, or one whose macOS was updated there. If yours
+doesn't start, your VM in UTM is as it was, and we'd like to hear of it.
+
 ## Day to day
 
 `reims-ctl-gui` is a window, and `reims-ctl` with no command the same interface in a terminal. In
@@ -90,6 +123,13 @@ edit its CPU cores and their threads, memory, displays (up to four), resolution,
 GPU, audio and logs, change its installer, print the exact QEMU command it runs, and zip its logs
 with the host's details into Downloads for a bug report. A VM asking for more vCPUs than the host
 has threads gets one for each thread.
+
+In an arm64 VM on a PC, more vCPUs help work that uses all of them, such as compiling, and fewer
+keep windows smooth.
+
+A new VM gets half your computer's memory, at most 16 GB. If you give it more and that leaves less
+than 16 GB for everything else, reims-ctl says so, and the VM runs all the same. Give it less if the
+computer gets slow or the VM stops for moments.
 
 Right-click a VM in the window's list to start or stop it, open its settings or delete it. **Create
 shortcut** there puts a shortcut with the VM's name on your desktop, which starts the VM without
@@ -102,6 +142,8 @@ reims-ctl list                  # the VMs and whether they run
 reims-ctl suspend mac           # save it to disk with its open apps and end it; start brings it back
 reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
+reims-ctl resize mac 256G       # make its disk larger, below
+reims-ctl rename mac work       # give it another name; it has to be shut down
 reims-ctl update-opencore mac --sip off   # turn off System Integrity Protection, below
 reims-ctl command mac           # a script that starts it as start does, with the QEMU command it runs; on Windows add -o mac.cmd
 reims-ctl screenshot mac        # save what its screen shows as a PNG
@@ -111,6 +153,13 @@ reims-ctl update                # see install.md, "Update"
 ```
 
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`.
+
+Where your computer doesn't have a VM's disk in its memory, as after a restart of the computer, a
+start reads it from the drive ahead of macOS. For that, reims-ctl keeps a small file, `disk.starts`,
+in the VM's directory, which names what macOS read in the first minute of its last start. So the
+first start of a VM only makes the file, as does the first start of a VM you already had, and later
+starts gain from it. A macOS 26 VM on a laptop with an NVMe drive came to its login window in
+10.5 s in place of 12.1.
 
 `csrutil disable` in Recovery lasts only until an x86-64 VM's next start.
 `reims-ctl update-opencore mac --sip off` turns System Integrity Protection off for good, and
@@ -156,9 +205,10 @@ window has the button under **This computer**, and `B` opens the terminal interf
 
 ### Suspend a VM
 
-`reims-ctl suspend` writes a running x86-64 VM's memory to its directory, readable by you alone, and
-ends it. The next `reims-ctl start` brings it back as it was, its open apps and unsaved documents
-with it. It works on Linux with an AMD or Intel GPU; in the interface, `z` suspends the selected VM.
+`reims-ctl suspend` writes a running VM's memory to its directory, readable by you alone, and ends
+it. The next `reims-ctl start` brings it back as it was, its open apps and unsaved documents with it.
+It works on Linux with an AMD or Intel GPU, for Intel Mac guests and, on an x86-64 computer, for
+arm64 guests; in the interface, `z` suspends the selected VM.
 Where it can't save a VM it says why and what to do, and the VM runs on;
 [known issues](known-issues.md#some-vms-cant-be-suspended) lists the cases. Until the save is
 done, closing the window doesn't turn the VM off and `reims-ctl stop` waits; only `stop --force`
@@ -168,6 +218,39 @@ mac --discard-suspended` boots the VM fresh, and what was unsaved in its open ap
 update of reims-vgpu alone doesn't matter: the VM keeps the version it was suspended with until its
 next boot. On Reims OS, `reims-ctl update` updates the graphics driver too, so it names the suspended
 VMs and asks before it goes on.
+
+### Make a VM's disk larger
+
+`reims-ctl resize` makes the disk of an x86-64 VM larger while the VM is shut down. A disk can't be
+made smaller again, except by going back to a snapshot from before, which has the old size.
+
+```sh
+reims-ctl resize mac 256G
+```
+
+macOS goes on using the old size until you tell it about the new one. Start the VM, open Terminal in
+macOS and run these three commands in one window, one at a time:
+
+```sh
+D=$(diskutil info / | awk '/Physical Store/ {print $NF}'); echo $D
+diskutil repairDisk ${D%s*}
+diskutil apfs resizeContainer $D 0
+```
+
+1. The first finds the partition macOS is on and prints it, such as `disk0s2`. The number can change
+   each time the VM starts.
+2. The second fits the disk's partition map to the new size. It warns that it might erase a small
+   partition, such as `disk0s1`, which the VM doesn't start from. Type `y` and press Return. In our
+   test nothing on that partition changed.
+3. The third gives macOS all the space. It checks the disk first, and ends with "Finished APFS
+   operation".
+
+`diskutil list` then shows the partition at its new size, and you don't need to restart macOS. Without
+the second command, the third says it finished but changes nothing. The disk's file on your computer
+grows only as macOS writes to it.
+
+We tried this with macOS 26.7.2, from 128 to 200 GB. The files on the disk were unchanged, and
+`diskutil verifyVolume` found nothing wrong.
 
 ## The window takes your keyboard shortcuts
 

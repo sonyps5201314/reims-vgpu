@@ -189,6 +189,15 @@ pub trait FrameSink: Send + Sync {
     /// thread, which must not wait here. A sink that chose how the window shows by what it could
     /// ask of the desktop then may ask again.
     fn shown_again(&self) {}
+
+    /// The window moved, on the UI thread, which must not wait here. It may be on another screen
+    /// by the window system's own say, whatever the window was told ([`FrameSink::screen_changed`]).
+    fn moved(&self) {}
+
+    /// The window is on another screen, fills one or leaves it, or the host's screens changed, the
+    /// rate one runs at among it, on the UI thread, which must not wait here. A sink that chose how
+    /// the window shows by its screen looks at the screen again.
+    fn screen_changed(&self) {}
 }
 
 /// What makes a window's Vulkan surface, on its render thread: on Linux SDL's window, on macOS
@@ -227,6 +236,45 @@ pub trait VulkanTarget {
     fn direct_plane(&self) -> Option<Box<dyn crate::direct::DirectPlane>> {
         None
     }
+
+    /// What the compositor says of the window's presents: on Linux under Wayland
+    /// (`native/linux/presentation.rs`), which the caller drops before the window goes, as it drops
+    /// the window's Vulkan surface. `None` where the window system says nothing of them: X11,
+    /// Windows and macOS.
+    fn present_times(&self) -> Option<Box<dyn PresentTimes>> {
+        None
+    }
+}
+
+/// What the compositor says of a present ([`PresentTimes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screened {
+    /// The picture it showed, as the ask named it.
+    pub picture: u64,
+    /// When it was asked for, right before the present, in nanoseconds of the compositor's
+    /// presentation clock.
+    pub asked: u64,
+    /// When it was first on the screen, on that clock, and a refresh of the screen's then, 0 where
+    /// the compositor names none; `None` where it was discarded, another frame shown in its place.
+    pub shown: Option<(u64, u64)>,
+}
+
+/// Whether and when the compositor showed each of the window's presents. Used on the window's render
+/// thread; no call waits.
+pub trait PresentTimes: Send {
+    /// Takes what the compositor said since the last take, each present's answer in the order of
+    /// the asks.
+    fn take(&mut self, each: &mut dyn FnMut(Screened));
+
+    /// Whether the compositor tells of presents at all; `None` while that is not known yet.
+    fn tells(&self) -> Option<bool>;
+
+    /// Asks when the present about to be made, which shows `picture`, is on the screen: called right
+    /// before it, with no other commit of the window's between. Whether it was asked.
+    fn ask(&mut self, picture: u64) -> bool;
+
+    /// Takes back the last ask, whose present was refused.
+    fn take_back(&mut self);
 }
 
 /// A render thread's presenter, made of the sink at the first draw and made again after one ends

@@ -17,6 +17,7 @@ use crate::reims_util::size;
 use crate::suspend;
 use crate::vm::Vm;
 use anyhow::{Context, Result, anyhow, bail};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A VM as a checkpoint works it.
@@ -25,6 +26,8 @@ pub trait Guest {
     fn runs(&self) -> bool;
     /// Refuses one that can never be suspended.
     fn refuse(&self) -> Result<()>;
+    /// Refuses one that has a file its memory must fit which is none of `kept`, those a snapshot keeps.
+    fn could_keep(&self, kept: &[PathBuf]) -> Result<()>;
     /// The bytes free where its state goes.
     fn free(&self) -> Result<u64>;
     /// Suspends it, or leaves it running.
@@ -64,6 +67,11 @@ fn ready(vm: &Vm, guest: &dyn Guest, times: u64) -> Result<u64> {
         );
         return Err(shut_down_first(vm, &why));
     }
+    let kept = super::kept_of(vm, &super::parts(vm));
+    (guest.could_keep(&kept)).map_err(|e| shut_down_first(vm, &e))?;
+    super::refuse_cut_off(vm)?;
+    super::others_off(vm, "take the snapshot")?;
+    super::migrations(vm)?;
     let one = suspend::needs(vm) + take_copy(vm)?.map_or(0, |c| c.bytes);
     let free = guest.free()?;
     if one * times > free {
@@ -95,16 +103,19 @@ pub fn take_running(
     // Room for the way back too, which keeps the present first.
     let one = ready(vm, guest, 2)?;
     let name = new_name(vm, name)?;
-    progress(&format!(
-        "taking a snapshot of it as it runs: it stands still until its memory is on \
-         the disk, and the snapshot takes up to {}",
+    let begins = format!(
+        "taking a snapshot of it as it runs: it stands still until its memory is on the disk, and \
+         the snapshot takes up to {}",
         size(one)
-    ));
+    );
     let mut taken = Err(anyhow!("the snapshot was not taken"));
     let runs = guest
-        .suspend_while(progress, &mut |progress| {
-            taken = take_suspended(vm, &name, progress, cancel);
-        })
+        .suspend_while(
+            &mut suspend::once_it_saves(begins, progress),
+            &mut |progress| {
+                taken = take_suspended(vm, &name, progress, cancel);
+            },
+        )
         .map_err(|e| shut_down_first(vm, &e))?;
     // What a Ctrl-C ended is over: the start is not to end with it.
     cancel.store(false, Ordering::SeqCst);
@@ -151,10 +162,8 @@ pub fn go_back(
     let ran = guest.runs();
     let present = if ran {
         ready(vm, guest, 1)?;
-        progress(&format!(
-            "keeping it as it is now first, as the snapshot {now:?}"
-        ));
-        guest.suspend(progress)?;
+        let begins = format!("keeping it as it is now first, as the snapshot {now:?}");
+        guest.suspend(&mut suspend::once_it_saves(begins, progress))?;
         take_suspended(vm, &now, progress, cancel)
     } else if suspend::saved(vm) {
         take_suspended(vm, &now, progress, cancel)

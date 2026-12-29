@@ -720,6 +720,8 @@ impl App {
             if let Some(vm) = vm {
                 let _ = runtime::problems(&vm, host);
             }
+            // What runs an arm64 VM here, which the VM's details and the create's choice name.
+            let _ = crate::engine::installed(Profile::VmappleArm64, host);
             let _ = tx.send(Msg::Looked);
             let version = install::qemu_version(&qemu)
                 .map(|v| v.replace("QEMU emulator version ", "QEMU "))
@@ -829,7 +831,7 @@ impl App {
 
     fn reload(&mut self) -> Result<()> {
         let reg = Registry::load()?;
-        let selected = self.selected_name();
+        let selected = self.selected().map(|r| (r.name.clone(), r.dir.clone()));
         let mut ended = false;
         let rows = reg
             .vms
@@ -854,7 +856,11 @@ impl App {
             give_back_usb();
         }
         self.probe_paused();
-        let idx = selected.and_then(|n| self.rows.iter().position(|r| r.name == n));
+        // By its directory first, where one that `reims-ctl rename` gave another name still is.
+        let idx = selected.and_then(|(name, dir)| {
+            let there = self.rows.iter().position(|r| r.dir == dir);
+            there.or_else(|| self.rows.iter().position(|r| r.name == name))
+        });
         self.table.select(match (idx, self.rows.is_empty()) {
             (_, true) => None,
             (Some(i), _) => Some(i),
@@ -1783,7 +1789,7 @@ impl App {
                             let tools: Vec<_> = CLIPBOARD_TOOLS.iter().map(|t| t.0).collect();
                             self.say(
                                 &format!(
-                                    "no clipboard tool found ({}): press w to write it to a file",
+                                    "no clipboard tool here took it ({}): press w to write it to a file",
                                     tools.join(", ")
                                 ),
                                 Level::Warn,
@@ -2117,6 +2123,10 @@ impl App {
         if let Some(p) = runtime::pid(&vm) {
             let s = match self.selected().and_then(|r| r.paused.as_ref()) {
                 Some(why) if why.resumes() => format!("{} is paused: R resumes it", vm.name()),
+                Some(runtime::Paused::DiskWaits) => format!(
+                    "{} waits for this computer's disk, and goes on by itself: K powers it off",
+                    vm.name()
+                ),
                 Some(_) => format!(
                     "{} failed, and cannot be resumed: K powers it off, then s starts it again",
                     vm.name()
@@ -2916,10 +2926,13 @@ impl App {
             [profile] => self.open_create_form(*profile),
             _ => {
                 let mut body = String::from("This host runs:");
-                for p in profiles {
-                    body += &format!("\n- {}", p.describe(host));
+                let mut emulated = false;
+                for &p in profiles {
+                    let engine = crate::engine::known(p, host);
+                    body += &format!("\n- {}", p.describe_on(host, engine.as_deref()));
+                    emulated |= crate::engine::emulated(p, host, engine.as_deref());
                 }
-                if profiles.iter().any(|p| p.accel(host) == "tcg") {
+                if emulated {
                     body += "\n\nTCG, QEMU's emulation, runs an arm64 guest several times slower \
                              than an arm64 host does.";
                 }
@@ -2975,13 +2988,25 @@ impl App {
                 )
                 .required()
                 .show_if("source", &["path"]),
+                Field::path(
+                    "vm_folder",
+                    "VM to copy",
+                    "",
+                    "The folder of a VM with macOS 14 or later that Apple's Virtualization framework \
+                     runs (Tab completes), such as UTM's Mac.utm. Shut it down first, with FileVault \
+                     off. Its files are copied, and stay as they are.",
+                )
+                .required()
+                .tip("UTM's Mac.utm, say. Shut it down first, with FileVault off.")
+                .show_if("source", &["vm"]),
                 Field::text(
                     "disk_size",
                     "Disk size",
                     &format_mib(create::DEFAULT_DISK_MIB),
                     DISK_SIZE_HELP,
                 )
-                .required(),
+                .required()
+                .hide_if("source", "vm"),
             ];
             fields.extend(place_fields(profile));
             let form = Form::new("New arm64 VM", "create", fields);
@@ -3124,7 +3149,8 @@ impl App {
                 "Such as 8 GB.",
             )
             .tip("")
-            .unit(&memory_unit()),
+            .unit(&memory_unit())
+            .ram_of(c.profile),
         );
         // The displays', the resolution's, borderless's, the refresh rate's and the GPU's fields
         // are reims-vgpu's. An arm64 VM runs on nothing else, so it has them with no graphics to
@@ -3163,7 +3189,8 @@ impl App {
             fields.push(self.gpu_field(&c.gpu).show_if("graphics", LIBRARY));
         }
         // Not where the VM has no sound devices either way (crate::qemu::has_sound).
-        if crate::qemu::silent(c.profile, self.host).is_none() {
+        let engine = crate::engine::known(c.profile, self.host);
+        if crate::qemu::silent(c.profile, self.host, engine.as_deref()).is_none() {
             let devices = if self.host.os == Os::Mac {
                 "Two virtio sound devices on the Mac's sound, a speaker and a microphone. When an \
                  app in the VM first records, macOS asks whether it may use the microphone. To \
@@ -3459,13 +3486,21 @@ impl App {
                 let host = self.host;
                 let name = spec.name.clone();
                 self.spawn_for(f, &name, "creating", move |p| {
-                    let vm = create::create(spec, host, p)?;
+                    let mut finished = String::new();
+                    let vm = create::create(spec, host, &mut |s| {
+                        if s == create::FINISHED {
+                            finished = format!(" · {s}");
+                        }
+                        p(s);
+                    })?;
                     if vm.config.profile == Profile::VmappleArm64 {
-                        let sound = crate::qemu::lacks_sound(vm.config.profile, host)
-                            .map_or(String::new(), |lacks| format!(" · {lacks}"));
+                        let engine = crate::engine::installed(vm.config.profile, host).name;
+                        let lacks =
+                            crate::qemu::lacks_sound(vm.config.profile, host, engine.as_deref());
+                        let sound = lacks.map_or(String::new(), |lacks| format!(" · {lacks}"));
                         return Ok(format!(
                             "created {} in {}: its macOS is restored · s starts it, and its \
-                             first start makes its Data volume and starts it again{sound}",
+                             first start makes its Data volume and starts it again{sound}{finished}",
                             vm.name(),
                             paths::tilde(&vm.dir)
                         ));
@@ -3476,7 +3511,7 @@ impl App {
                         ""
                     };
                     Ok(format!(
-                        "created {} in {} · s starts it{next}",
+                        "created {} in {} · s starts it{next}{finished}",
                         vm.name(),
                         paths::tilde(&vm.dir)
                     ))
@@ -3687,18 +3722,26 @@ impl App {
                 s.opencore = opt_path("opencore");
             }
             Profile::VmappleArm64 => {
-                s.ipsw = Some(match f.choice("source").as_str() {
-                    "path" => opt_path("ipsw")
-                        .context("give the IPSW to restore")?
-                        .display()
-                        .to_string(),
-                    // latest, an earlier release's build, or the path of an IPSW downloaded
-                    // before
-                    other => other.to_string(),
-                });
-                s.disk = Some(DiskSource::New {
-                    size_mib: parse_size_mib(&f.text("disk_size")).context("disk size")?,
-                });
+                let source = f.choice("source");
+                if source == "vm" {
+                    s.disk = Some(DiskSource::Existing {
+                        path: opt_path("vm_folder").context("give the VM to copy")?,
+                        mode: ImportMode::Copy,
+                    });
+                } else {
+                    s.ipsw = Some(match source.as_str() {
+                        "path" => opt_path("ipsw")
+                            .context("give the IPSW to restore")?
+                            .display()
+                            .to_string(),
+                        // latest, an earlier release's build, or the path of an IPSW downloaded
+                        // before
+                        _ => source,
+                    });
+                    s.disk = Some(DiskSource::New {
+                        size_mib: parse_size_mib(&f.text("disk_size")).context("disk size")?,
+                    });
+                }
             }
         }
         if f.is_shown("graphics") {
@@ -4626,6 +4669,7 @@ fn place_fields(profile: Profile) -> Vec<Field> {
         )
         .tip("")
         .unit(&memory_unit())
+        .ram_of(profile)
         .required(),
     );
     fields
@@ -4655,8 +4699,8 @@ const SSH_PORT_TIP: &str = "A port on 127.0.0.1 forwarded to the guest's SSH (Re
 const INSTALLER_TIP: &str = "A raw image, or a DMG, converted to a raw image in the VM's directory. Once \
                              macOS is installed, empty this to eject it.";
 
-const DISK_SIZE_HELP: &str = "The most the new disk can grow to, which can't be changed later. It takes \
-                              only what macOS writes.";
+const DISK_SIZE_HELP: &str = "The most the new disk can grow to. It takes only what macOS writes, and \
+                              reims-ctl resize can make an x86-64 VM's larger later.";
 
 /// The graphics choice of a VM, at `current`.
 fn graphics_field(current: Graphics) -> Field {
@@ -4961,10 +5005,21 @@ fn clipboard_input(windows: bool, s: &str) -> Vec<u8> {
     }
 }
 
+/// How long a clipboard program may take, while the interface stands still: each ends at once, as
+/// the ones that go on holding the text do so in a process of their own.
+const CLIPBOARD_WAIT: Duration = Duration::from_secs(3);
+
+/// Gives `s` to the clipboard by the first of [`CLIPBOARD_TOOLS`] that takes it: its name.
 fn copy_to_clipboard(s: &str) -> Option<&'static str> {
+    copy_by(CLIPBOARD_TOOLS, s, CLIPBOARD_WAIT)
+}
+
+/// [`copy_to_clipboard`], by `tools`, each within `limit`. One waits for a desktop that stands
+/// still, or for a display that is gone.
+fn copy_by<'a>(tools: &[(&'a str, &[&str])], s: &str, limit: Duration) -> Option<&'a str> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    for (tool, args) in CLIPBOARD_TOOLS {
+    for (tool, args) in tools {
         let Ok(mut child) = Command::new(tool)
             .args(*args)
             .stdin(Stdio::piped())
@@ -4975,9 +5030,11 @@ fn copy_to_clipboard(s: &str) -> Option<&'static str> {
             continue;
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&clipboard_input(cfg!(windows), s));
+            let input = clipboard_input(cfg!(windows), s);
+            // One that reads nothing would hold a write of more than its pipe takes.
+            std::thread::spawn(move || stdin.write_all(&input));
         }
-        if child.wait().map(|st| st.success()).unwrap_or(false) {
+        if crate::ask::end_within(&mut child, limit).is_some_and(|st| st.success()) {
             return Some(tool);
         }
     }
@@ -5000,7 +5057,8 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               Esc closes it meanwhile, and it opens again if the create fails. On an arm64
               Mac or arm64 Linux, it makes an arm64 VM: from the current macOS or an earlier
               one, which reims-ctl downloads from Apple (15 to 26 GB) and keeps for the next,
-              or an IPSW you have, restored onto its new disk. On x86-64 Linux and Windows,
+              or an IPSW you have, restored onto its new disk, or as a copy of a VM you have in
+              UTM or a similar app. On x86-64 Linux and Windows,
               which run both, it asks which first; there an arm64 VM is emulated by TCG,
               several times slower
   s           start it. An x86-64 VM's About This Mac names this host's processor family,
@@ -5309,16 +5367,7 @@ fn usb_view(
     let has = rows.iter().filter(|r| r.chosen.is_some()).count();
     // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
     let unlisted = devices.is_empty().then(usb::unlisted).flatten();
-    // The hint is for devices QEMU can't open, not for one holding a disk the host uses, which the
-    // guard refuses whatever its driver.
-    let closed = (rows.iter().filter_map(|r| r.device.as_ref()))
-        .any(|d| !d.usable() && d.holds().is_none())
-        .then(|| {
-            usb::stopped(format!(
-                "A VM can't use what you can't open: {}",
-                usb::fix()
-            ))
-        });
+    let closed = usb::closed_note(rows.iter().filter_map(|r| r.device.as_ref()));
     GivenView {
         title: format!("{vm}: USB devices"),
         intro: format!(
@@ -5444,8 +5493,8 @@ fn profile_label(p: Profile) -> &'static str {
 /// The arm64 form's choices of macOS: the newest that's supported (`latest`), by its name once
 /// Apple's catalog is read, first; then, newest first, the other releases to download
 /// (reims-restore's releases.rs), each by its build, and the IPSWs downloaded, each by its path;
-/// then an IPSW of the user's own (`path`). A release downloaded already is offered once, as
-/// downloaded, and one a create refuses to download isn't offered.
+/// then an IPSW of the user's own (`path`), and another app's VM (`vm`). A release downloaded
+/// already is offered once, as downloaded, and one a create refuses to download isn't offered.
 fn ipsw_options(
     catalog: Option<&Result<Vec<reims_restore::catalog::Entry>, String>>,
 ) -> Vec<(String, String)> {
@@ -5492,6 +5541,7 @@ fn ipsw_options(
     let mut v: Vec<(String, String)> = latest;
     v.extend(rest.into_iter().map(|r| r.2));
     v.push(("path".into(), "An IPSW of my own".into()));
+    v.push(("vm".into(), "A VM I have in UTM or a similar app".into()));
     v
 }
 
@@ -6037,6 +6087,7 @@ mod tests {
             let mut v: Vec<String> = first.iter().map(|s| s.to_string()).collect();
             v.extend_from_slice(rest);
             v.push("An IPSW of my own".into());
+            v.push("A VM I have in UTM or a similar app".into());
             v
         };
         assert_eq!(
@@ -6153,6 +6204,32 @@ mod tests {
         mac.ipsws_asked = true;
         press(&mut mac, [KeyCode::Char('n')]);
         assert_eq!(created(&mac).map(|c| c.0), Some(Profile::VmappleArm64));
+    }
+
+    /// An arm64 form that makes the VM of another app's asks for its folder, and for no disk size.
+    #[test]
+    fn the_arm64_form_takes_another_apps_vm() {
+        let _env = crate::testenv::Env::new("tui-another-apps-vm");
+        let mut app = App::with(Host {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        });
+        app.ipsw_catalog = Some(Ok(Vec::new()));
+        app.open_create();
+        let mut f = form(&app).clone();
+        assert!(f.is_shown("disk_size") && !f.is_shown("vm_folder"));
+        f.choose("source", "vm");
+        assert!(!f.is_shown("disk_size") && f.is_shown("vm_folder"));
+        f.set_text("vm_folder", "/files/Mac.utm");
+        let spec = app.spec_from(Profile::VmappleArm64, &f).unwrap();
+        assert_eq!(spec.ipsw, None);
+        let Some(DiskSource::Existing { path, mode }) = spec.disk else {
+            panic!("{:?}", spec.disk);
+        };
+        assert_eq!(
+            (path, mode),
+            (paths::absolute("/files/Mac.utm"), ImportMode::Copy)
+        );
     }
 
     /// The question before an update to a release names the releases followed, offers the others,
@@ -6332,6 +6409,51 @@ mod tests {
         assert_eq!((f.text("name"), f.text("disk_path")), (name, disk));
     }
 
+    /// A create that finds its VM made by one that was stopped says so in the interface too: in the
+    /// line it ends with, and in the form where it was asked for another VM than the one there.
+    #[test]
+    fn a_create_says_that_a_stopped_one_had_made_its_vm() {
+        use create::tests::{Making, spec_of, unlist};
+        for other in [false, true] {
+            let env = crate::testenv::Env::new("tui-create-finished");
+            let (_, host) = spec_of(Making::New, &env);
+            let mut app = App::with(host);
+            app.macos_versions = Some(Ok(Vec::new()));
+            press(
+                &mut app,
+                [KeyCode::Char('n'), KeyCode::Enter, KeyCode::Char('t')],
+            );
+            press(
+                &mut app,
+                [KeyCode::Down, KeyCode::Right, KeyCode::Right, KeyCode::Down],
+            );
+            let disk = env.root.join("theirs.img").to_string_lossy().into_owned();
+            press(&mut app, disk.chars().map(KeyCode::Char));
+            let mut spec = app.spec_from(Profile::Q35X86_64, form(&app)).unwrap();
+            if other {
+                spec.cpus = Some(spec.cpus.unwrap_or_default() + 2);
+            }
+            create::create(spec.clone(), host, &mut |_| {}).unwrap();
+            unlist(&spec, None);
+            app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            assert_eq!(form(&app).busy.as_ref().unwrap().1, "creating");
+            let ended = loop {
+                match app.rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    Msg::Done(_, _, ended) => break ended,
+                    m => app.message(m),
+                }
+            };
+            match ended {
+                Ok(said) => assert!(
+                    !other && said.line.contains(create::FINISHED),
+                    "{}",
+                    said.line
+                ),
+                Err(e) => assert!(other && e.contains("reims-ctl delete t deletes"), "{e}"),
+            }
+        }
+    }
+
     /// The create form says as a name is typed that a VM has it, that one of it is being made, that
     /// its folder is in the way, or that no VM can be called that, and is told of a VM that came
     /// while it was open. A VM whose folder is put elsewhere can have the name of a folder.
@@ -6449,6 +6571,7 @@ mod tests {
                     ("installer", ""),
                     ("disk", ""),
                     ("path", ""),
+                    ("vm", ""),
                 ] {
                     let mut f = opened.clone();
                     f.choose("source", source);
@@ -6492,7 +6615,7 @@ mod tests {
         }
         // What is asked for, by the choice that asks for it.
         assert!(
-            asked.iter().eq(["Disk image", "IPSW", "Installer image"]),
+            (asked.iter()).eq(["Disk image", "IPSW", "Installer image", "VM to copy"]),
             "{asked:?}"
         );
     }
@@ -6589,8 +6712,8 @@ mod tests {
         let env = crate::testenv::Env::new("tui-slow-qemu");
         let go = env.root.join("go");
         let waits = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.1; done\necho QEMU emulator version 11.2.0\n",
-            go.to_string_lossy().replace('\\', "/")
+            "#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.1; done\necho QEMU emulator version 11.2.0\n",
+            crate::testenv::sh(&go)
         );
         let qemu = crate::testenv::program(&env.root.join("qemu"), &waits);
         env.set("REIMS_CTL_QEMU", &qemu);
@@ -6866,6 +6989,47 @@ mod tests {
         assert!(f.fields.iter().all(|f| f.key != "threads_per_core"));
     }
 
+    /// A form says of the memory that is filled in what it leaves the computer, where that is too
+    /// little: a create's as it is typed, an edit's as it opens, and either takes it.
+    #[test]
+    fn a_form_says_what_its_memory_leaves_the_computer() {
+        let eight = create::HostCores {
+            performance: 8,
+            efficiency: 0,
+        };
+        create::on_a_host_of(eight, 16, 31_950);
+        let note = |f: &Form| {
+            let memory = f.fields.iter().find(|f| f.key == "memory");
+            f.note_of(memory.unwrap())
+        };
+        let left = |gb| Some(format!("That leaves {gb} GB for everything else."));
+        for profile in [Profile::Q35X86_64, Profile::VmappleArm64] {
+            let mut app = test_app(Vec::new());
+            app.open_create_form(profile);
+            let Some(Overlay::Form(_, mut f)) = app.overlay.take() else {
+                panic!("no form");
+            };
+            assert_eq!((f.text("memory"), note(&f)), ("15 GB".into(), None));
+            for (typed, said) in [
+                ("16", left(15)),
+                ("24 GB", left(7)),
+                ("8G", None),
+                ("", None),
+            ] {
+                f.set_text("memory", typed);
+                assert_eq!(note(&f), said, "{typed}");
+            }
+            f.set_text("memory", "24");
+            assert_eq!(f.wrong("memory"), None);
+        }
+        let mut row = vm_row("t");
+        row.vm.as_mut().unwrap().config.memory_mib = 20 << 10;
+        let mut app = test_app(vec![row]);
+        app.table.select(Some(0));
+        app.open_edit();
+        assert_eq!(note(form(&app)), left(11));
+    }
+
     /// An edit form left open while a command changes the VM's settings saves nothing over them,
     /// and says so; one opened after it saves.
     #[test]
@@ -6920,7 +7084,7 @@ mod tests {
         let vm = row.vm.as_mut().unwrap();
         vm.dir = env.root.join("vms/t");
         std::fs::create_dir_all(vm.pidfile().parent().unwrap()).unwrap();
-        let mut qemu = runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = runtime::test_qemu(&vm.pidfile());
         row.pid = runtime::pid(vm);
         assert!(row.pid.is_some());
         let mut app = test_app(vec![row]);
@@ -6930,6 +7094,10 @@ mod tests {
             (
                 Some(runtime::Paused::Failed),
                 "t failed, and cannot be resumed: K powers it off, then s starts it again",
+            ),
+            (
+                Some(runtime::Paused::DiskWaits),
+                "t waits for this computer's disk, and goes on by itself: K powers it off",
             ),
         ] {
             app.rows[0].paused = paused;
@@ -7281,7 +7449,7 @@ mod tests {
         let mut reg = Registry::default();
         reg.add("t", &dir).unwrap();
         reg.save().unwrap();
-        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile());
         let mut app = App::with(LINUX);
         app.reload().unwrap();
         app.overlay = Some(Overlay::Usb {
@@ -7465,9 +7633,9 @@ mod tests {
         let util = crate::testenv::program(
             &env.root.join("reims-util"),
             &format!(
-                "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp -p '{}' \"$2\"\n\
+                "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp -p {} \"$2\"\n\
                  echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-                made.display()
+                crate::testenv::sh(&made)
             ),
         );
         env.set("REIMS_CTL_UTIL", &util);
@@ -8536,7 +8704,7 @@ mod tests {
         assert_ne!(first(&app), C::Stop);
 
         let off = starts(&mut app);
-        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile());
         app.command(C::Stop);
         assert!(!off.load(Ordering::SeqCst));
         let Some(Overlay::Confirm { title, body, .. }) = &app.overlay else {
@@ -8605,6 +8773,27 @@ mod tests {
             assert_eq!(options.len(), answers, "{body}");
             assert_eq!(body.contains("is beta's"), name == "alpha", "{body}");
         }
+    }
+
+    /// The selected VM stays selected as `reims-ctl rename` gives it another name, which moves it in
+    /// the list: a key pressed next goes to it, not to the VM that has its place.
+    #[test]
+    fn a_vm_renamed_elsewhere_stays_selected() {
+        let env = crate::testenv::Env::new("tui-renamed");
+        for name in ["alpha", "beta", "gamma"] {
+            let mut vm = vm_row(name).vm.unwrap();
+            vm.dir = env.root.join(name);
+            std::fs::create_dir_all(&vm.dir).unwrap();
+            vm.save().unwrap();
+            Registry::change(&mut |_| {}, |r| r.add(name, &vm.dir)).unwrap();
+        }
+        let mut app = test_app(Vec::new());
+        app.reload().unwrap();
+        app.table.select(Some(0));
+        crate::rename::rename("alpha", "zeta").unwrap();
+        app.reload().unwrap();
+        assert_eq!(app.selected_name().as_deref(), Some("zeta"));
+        assert_eq!(app.table.selected(), Some(2));
     }
 
     #[test]
@@ -8882,7 +9071,7 @@ mod tests {
         std::fs::remove_dir(t.dir.join("suspended")).unwrap();
         assert!(!shows(&mut app, "suspended"));
 
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         assert!(shows(&mut app, "reset: waits for GPU"));
         assert!(shows(&mut app, "Its device's reset waits for the GPU work"));
@@ -8966,7 +9155,7 @@ mod tests {
         };
 
         // t runs, as its start says, until its QEMU ends by itself.
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         let pid = qemu.id() as i32;
         app.reload().unwrap();
         let running = format!("t: running (pid {pid}); its window is open");
@@ -8980,7 +9169,7 @@ mod tests {
         assert_eq!(said(&app), ("t: stopped".into(), Level::Info));
 
         // Started elsewhere, as by the CLI: the line says it runs, and, said again, it stopped.
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         let pid = qemu.id() as i32;
         app.refresh_state();
         let now = (format!("t: running (pid {pid})"), Level::Info);
@@ -8992,7 +9181,7 @@ mod tests {
 
         // While this interface's work runs for t, its end says what happened.
         app.activity.insert("t".into(), "starting".into());
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         assert_eq!(said(&app).0, "t: stopped");
         app.activity.clear();
@@ -9008,7 +9197,7 @@ mod tests {
         assert_eq!(said(&app), u_line);
 
         // A line that u is not running says it runs once it does.
-        let mut other = crate::runtime::test_qemu(&u.pidfile(), 30);
+        let mut other = crate::runtime::test_qemu(&u.pidfile());
         app.refresh_state();
         let now = (format!("u: running (pid {})", other.id()), Level::Info);
         assert_eq!(said(&app), now);
@@ -9016,7 +9205,7 @@ mod tests {
         let _ = other.wait();
 
         // A stop QEMU traced the cause of says why: here its window was closed.
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         select(&mut app, "t");
         press(&mut app, [KeyCode::Char('d')]);
@@ -9037,7 +9226,7 @@ mod tests {
 
         // reims-vgpu's fatal error in QEMU's log since the start is named, with where the log
         // is: an error, which stays as the VM's state changes.
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         select(&mut app, "t");
         press(&mut app, [KeyCode::Char('d')]);
@@ -9055,7 +9244,7 @@ mod tests {
             paths::tilde(&t.qemu_log())
         );
         assert_eq!(said(&app), (fatal.clone(), Level::Error));
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         let _ = qemu.kill();
         let _ = qemu.wait();
@@ -9063,7 +9252,7 @@ mod tests {
 
         // One that QEMU ended without a shutdown, killed or crashed, is an error too.
         app.refresh_state();
-        let mut qemu = crate::runtime::test_qemu(&t.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&t.pidfile());
         app.refresh_state();
         press(&mut app, [KeyCode::Char('d')]);
         assert_eq!(said(&app).0, "t is running: stop it first");
@@ -9081,6 +9270,29 @@ mod tests {
             line.contains("needs. QEMU ended without shutting it down"),
             "{line}"
         );
+    }
+
+    /// A clipboard program that does not end, as one waiting for a desktop that stands still, holds
+    /// the interface for its limit alone, however much it was given, and the next takes the text.
+    #[test]
+    fn a_clipboard_program_that_never_ends_holds_the_interface_for_a_moment() {
+        let env = crate::testenv::Env::new("tui-clipboard");
+        let took = env.root.join("took");
+        let stuck = crate::testenv::program(&env.root.join("stuck"), "#!/bin/sh\nexec sleep 60\n");
+        let script = format!("#!/bin/sh\ncat > {}\n", crate::testenv::sh(&took));
+        let takes = crate::testenv::program(&env.root.join("takes"), &script);
+        let [stuck, takes] = [&stuck, &takes].map(|p| p.to_str().unwrap());
+        let text = "a command ".repeat(100_000);
+        let began = Instant::now();
+        let copied = copy_by(
+            &[(stuck, &[]), (takes, &[])],
+            &text,
+            Duration::from_secs(10),
+        );
+        assert_eq!(copied, Some(takes));
+        assert!(began.elapsed() < Duration::from_secs(30));
+        let input = clipboard_input(cfg!(windows), &text);
+        assert!(std::fs::read(&took).unwrap() == input);
     }
 
     /// What the copy key gives Windows' clip.exe is UTF-16, which it takes whatever the console's

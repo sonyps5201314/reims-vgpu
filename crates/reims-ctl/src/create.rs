@@ -18,7 +18,9 @@
 //! own device. Its IPSW is found, and downloaded where it isn't here (ipsw.rs), before its
 //! directory is made; the restore checks the space it writes before it writes anything. An IPSW
 //! makes an arm64 VM on any host that runs one, so on Linux on x86-64, whose default is an x86-64
-//! VM, `--ipsw` picks it.
+//! VM, `--ipsw` picks it. Or it is another app's VM, as UTM's, that Apple's Virtualization framework
+//! runs, whose disk, auxiliary storage and machine identifier are copied (import.rs): a folder given
+//! as the disk picks that.
 //!
 //! A VM's directory on a FAT file system, which holds no file of 4 GiB or more, is refused for a
 //! disk that can grow past that, before any download or write, and so is a download that FAT
@@ -41,6 +43,7 @@ use crate::ask::{LIMIT, LONG, ask, ask_within};
 use crate::copy;
 use crate::gpu;
 use crate::host::{Host, Profile};
+use crate::import::Parts;
 use crate::install;
 use crate::ipsw;
 use crate::opencore::{self, Identity};
@@ -50,6 +53,7 @@ use crate::reims_util::{self, Download};
 use crate::restore::{self, Restorer};
 use crate::vm::*;
 use anyhow::{Context, Result, bail};
+use reims_restore::sys::steps;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -347,7 +351,9 @@ pub fn host_memory_mib() -> u64 {
 ///   at least 2; an arm64 VM, which TCG emulates there, and any VM on a Windows host get one for
 ///   each core;
 /// - on an x86-64 host that lists efficiency cores beside others (a hybrid Intel CPU), its
-///   performance cores and half its efficiency cores, at least 2 and at most 16;
+///   performance cores and half its efficiency cores, at least 2 and at most 16; an arm64 VM, which
+///   TCG emulates there, one for each performance core, but 6 where there are fewer of those, and
+///   never more than an x86-64 VM ([`emulated_cores_for`]);
 /// - on any other host, half its logical CPUs, at least 2 and at most 8: a Mac, an arm64 Linux
 ///   host, and one whose cores cannot be read.
 ///
@@ -384,7 +390,7 @@ pub fn default_layout(profile: Profile) -> CpuLayout {
     match profile {
         Profile::Q35X86_64 => cpus_for(logical, cores, on_windows()),
         Profile::VmappleArm64 => CpuLayout {
-            cores: cores_for(logical, cores),
+            cores: emulated_cores_for(logical, cores),
             threads: 1,
         },
     }
@@ -428,6 +434,28 @@ fn cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
             n.min(logical).clamp(2, 16)
         }
         None => (logical / 2).clamp(2, 8),
+    }
+}
+
+/// The cores of a new arm64 VM. On a host with two kinds of cores, which only an x86-64 one is known
+/// to have ([`host_cores`]), so that the VM is emulated, they are as many as its performance cores,
+/// but 6 where those are fewer, and never more than [`cores_for`]'s; on any other host, that count.
+///
+/// Fewer vCPUs than an x86-64 VM gets keep the windows smoother, and cost work that is spread over
+/// all of them. Measured with an arm64 macOS 27.3 on one laptop CPU of 6 performance and 8
+/// efficiency cores, one or two starts at each count (docs/qemu.md, "x86-64 macOS guests: the
+/// default vCPU count"). The VM's CPUs were emulated by
+/// [Rootstock](https://github.com/steelbrain/rootstock), an ARM translator in beta, under QEMU: a
+/// window dragged for 12 s showed 7.5 gaps over 25 ms between its frames with 6 vCPUs, 31 with 10
+/// and 27.5 with 14 (medians), and 280 short programs side by side took 3.15 s with 6 and 2.44 s
+/// with 10. reims-ctl's own emulated arm64 VMs run on QEMU's TCG, where it was not measured: the
+/// count is extrapolated there, as every other shape's is. The 6 below which it does not go is a
+/// choice, not measured.
+fn emulated_cores_for(logical: u32, cores: Option<HostCores>) -> u32 {
+    let most = cores_for(logical, cores);
+    match cores {
+        Some(c) if c.performance > 0 && c.efficiency > 0 => c.performance.max(6).min(most),
+        _ => most,
     }
 }
 
@@ -698,7 +726,60 @@ fn cpu_list(text: &str) -> Option<Vec<u32>> {
 }
 
 pub fn default_memory_mib() -> u64 {
-    ((host_memory_mib() / 2) / 1024 * 1024).clamp(4096, 16384)
+    default_memory_of(host_memory_mib())
+}
+
+/// [`default_memory_mib`] on a host of `host_mib`.
+fn default_memory_of(host_mib: u64) -> u64 {
+    ((host_mib / 2) / 1024 * 1024).clamp(4096, 16384)
+}
+
+/// What is to be left of a computer's memory beside a VM's RAM, below which a VM given more than a
+/// new one gets is said to leave too little ([`memory_left`]). It is for the computer's other
+/// programs and for what the VM takes beyond its RAM, up to 2.5 GiB of it for the graphics
+/// (measured, docs/known-issues.md). On a computer sold with 32 GB, a VM of 16 GiB left some 15:
+/// it swapped, and the VM's CPUs stood still for up to 1.1 s at a time (a user's report). A Mac is
+/// no different: macOS in the VM soon touches nearly all its RAM, and none of it comes back while
+/// the VM runs.
+const LEAVE_MIB: u64 = 16 << 10;
+
+/// What QEMU keeps of the code it translates for an emulated VM, at most (its default `tb-size`).
+const TRANSLATED_MIB: u64 = 1024;
+
+/// What `memory_mib` for a VM leaves of a computer's `host_mib`, where that is too little. `emulated`
+/// is a VM that QEMU emulates. What a new VM gets by itself never is, whatever the computer has.
+fn memory_left_of(memory_mib: u64, host_mib: u64, emulated: bool) -> Option<u64> {
+    let left = host_mib.saturating_sub(memory_mib);
+    let leave = LEAVE_MIB + if emulated { TRANSLATED_MIB } else { 0 };
+    (memory_mib > default_memory_of(host_mib) && left < leave).then_some(left)
+}
+
+/// What `memory_mib` for a VM of `profile` leaves for all else on this computer, "15 GB", where that
+/// is too little ([`memory_left_of`]). It goes by the memory that is installed, not by what is free
+/// now, which a start looks at ([`crate::runtime::short_host_note`]).
+fn memory_left(memory_mib: u64, profile: Profile) -> Option<String> {
+    let emulated = profile.accel(Host::current()) == "tcg";
+    let left = memory_left_of(memory_mib, host_memory_mib(), emulated)?;
+    Some(match left / 1024 {
+        0 => "nothing".into(),
+        gb => format!("{gb} GB"),
+    })
+}
+
+/// What a form notes of a VM's memory that leaves this computer too little ([`memory_left`]).
+pub fn memory_short(memory_mib: u64, profile: Profile) -> Option<String> {
+    let left = memory_left(memory_mib, profile)?;
+    Some(format!("That leaves {left} for everything else."))
+}
+
+/// What a create, a `set` and a start say of it, in a line: with what to do.
+pub fn memory_note(memory_mib: u64, profile: Profile) -> Option<String> {
+    let left = memory_left(memory_mib, profile)?;
+    Some(format!(
+        "{} for this VM leaves {left} for everything else on this computer. If it gets slow, \
+         give the VM less.",
+        crate::vm::format_mib(memory_mib)
+    ))
 }
 
 pub fn default_dir(name: &str) -> PathBuf {
@@ -707,15 +788,15 @@ pub fn default_dir(name: &str) -> PathBuf {
 
 /// The names whose [`default_dir`] a create refuses, as it holds something: a VM's files that a
 /// delete kept, or the person's own. Not one that an interrupted create left, which the next
-/// removes.
+/// removes, or puts on the list where the VM in it is made ([`finish_left`]).
 pub fn held_names() -> Vec<String> {
-    let Ok(dirs) = std::fs::read_dir(paths::default_vms_dir()) else {
+    let Ok(dirs) = steps::read_dir(paths::default_vms_dir()) else {
         return Vec::new();
     };
     dirs.flatten()
         .filter(|d| {
-            std::fs::read_dir(d.path()).is_ok_and(|mut held| held.next().is_some())
-                && !d.path().join(CREATING).exists()
+            steps::read_dir(d.path()).is_ok_and(|mut held| held.next().is_some())
+                && !steps::exists(d.path().join(CREATING))
         })
         .filter_map(|d| d.file_name().into_string().ok())
         .collect()
@@ -789,7 +870,7 @@ fn create_until(
     Registry::changeable()?;
     let profile = match spec.profile {
         Some(p) => p,
-        None if spec.ipsw.is_some() => Profile::VmappleArm64,
+        None if spec.ipsw.is_some() || another_apps(&spec).is_some() => Profile::VmappleArm64,
         None => host.default_profile().context(crate::host::UNSUPPORTED)?,
     };
     if !Profile::supported_on(host).contains(&profile) {
@@ -799,6 +880,7 @@ fn create_until(
     // is after all three.
     let config = base_config(&spec, profile, PathBuf::new(), ImageFormat::Raw);
     config.check_settings()?;
+    let asked = asked_for(&spec, profile);
     if spec.macos.is_some() || spec.installer.is_some() {
         crate::vm::check_installer_memory(config.memory_mib)?;
     }
@@ -831,7 +913,7 @@ fn create_until(
         if let Some(why) = crate::host::arm64_cpu_problem(host) {
             bail!("{why}");
         }
-        return create_vmapple(spec, progress, restorer, cancel);
+        return create_vmapple(spec, &asked, progress, restorer, cancel);
     }
     if spec.ipsw.is_some() {
         bail!("an IPSW makes an arm64 VM, not an x86-64 one");
@@ -842,6 +924,9 @@ fn create_until(
     }
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
     // Checked here, before a download, and again as the directory is taken, after it (claim).
+    if let Some(vm) = finish_left(&spec.name, &asked, &dir, progress)? {
+        return Ok(vm);
+    }
     check_free(&dir)?;
     // What was given is checked before the slow steps: a download, a disk's copy.
     let mut foreign = None;
@@ -963,7 +1048,8 @@ fn create_until(
             e
         }
     });
-    finish(&spec.name, &dir, taken, result, progress)
+    let made = result.map(|vm| (vm, macos));
+    finish(&spec.name, &asked, &dir, taken, made, progress)
 }
 
 /// Refuses macOS `version` where reims-ctl doesn't download it, or where the host's CPU can't run
@@ -1059,36 +1145,62 @@ fn room(dir: &Path) -> Option<u64> {
     reims_restore::pipeline::free_space(dir).ok()
 }
 
-/// Saves and registers the VM made in `dir`, or, where making it failed, removes what was made:
-/// `dir` itself where the create made it, else everything in it. The marker goes last, while
-/// the claim still holds it, so no other create takes the directory for a leftover meanwhile.
+/// Saves and registers the VM made in `dir`, of the macOS beside it where that is known, or, where
+/// making it failed, removes what was made: `dir` itself where the create made it, else everything
+/// in it. The marker goes last, while the claim still holds it, so no other create takes the
+/// directory for a leftover meanwhile, and a create that is stopped here is finished by the next
+/// ([`finish_left`]): the marker holds what this one was `asked` for.
 fn finish(
     name: &str,
+    asked: &str,
     dir: &Path,
     taken: Claim,
-    result: Result<Vm>,
+    made: Result<(Vm, Option<String>)>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Vm> {
-    let vm = match result {
+    // Its settings make a VM of what is in the directory: without them all of it goes too, a disk of
+    // up to 26 GB among it, which nothing would name.
+    let saved = made.and_then(|(vm, macos)| {
+        taken.say(asked, macos.as_deref())?;
+        vm.save()?;
+        Ok(vm)
+    });
+    let vm = match saved {
         Ok(vm) => vm,
         Err(e) => {
-            let _ = empty(dir, Some(CREATING.as_ref()));
-            let _ = std::fs::remove_file(dir.join(CREATING));
+            // Where something stays, as on Windows what another program holds, the marker stays
+            // beside it, by which the next create takes it for a leftover.
+            if empty(dir, Some(CREATING.as_ref())).is_ok() {
+                let _ = steps::remove_file(dir.join(CREATING));
+            }
             let made = taken.made;
             drop(taken);
             if made {
-                let _ = std::fs::remove_dir(dir);
+                let _ = steps::remove_dir(dir);
             }
             return Err(e);
         }
     };
-    // Where the save fails, the claim ends with its marker left: the next create takes what
-    // this one made for a leftover.
-    vm.save()?;
-    // A marker left beside the saved VM takes nothing from it: a directory that holds a VM is
-    // never taken for a leftover (leftover), so the create goes on to register it.
+    list(name, dir, taken, progress)?;
+    progress("done");
+    Ok(vm)
+}
+
+/// Puts the VM made in `dir` on the list as `name`, then removes its marker.
+fn list(name: &str, dir: &Path, taken: Claim, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    // Read again: VMs may have come and gone while this one was made, over a download.
+    Registry::change_once_free(progress, |reg| reg.add(name, dir)).with_context(|| {
+        format!(
+            "{name} is made, in {}, but the list of VMs couldn't be written, so no command knows \
+             it yet: once that is mended, the same create again puts it on the list, and makes \
+             nothing anew",
+            paths::tilde(dir)
+        )
+    })?;
+    // A marker left beside the VM takes nothing from it: a directory on the list is never taken for
+    // a leftover ([`leftover`]).
     let marker = dir.join(CREATING);
-    if let Err(e) = std::fs::remove_file(&marker)
+    if let Err(e) = steps::remove_file(&marker)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         progress(&format!(
@@ -1098,20 +1210,107 @@ fn finish(
         ));
     }
     drop(taken);
-    // Read again: VMs may have come and gone while this one was made, over a download.
-    Registry::change_once_free(progress, |reg| reg.add(name, dir)).with_context(|| {
+    Ok(())
+}
+
+/// What a create says that found the VM it was asked for made already, by one that was stopped
+/// before it put it on the list ([`finish_left`]).
+pub const FINISHED: &str = "an earlier create had made it, and was stopped before it put it on the \
+                            list of VMs: it is on the list now, and nothing was made anew";
+
+/// What `spec` asks for, for a VM of `profile`, as its marker holds it: two creates that ask for the
+/// same VM say the same, in one line.
+fn asked_for(spec: &Spec, profile: Profile) -> String {
+    let spec = Spec {
+        profile: Some(profile),
+        ..spec.clone()
+    };
+    format!("{spec:?}")
+}
+
+/// Puts the VM `name` on the list that a create made in `dir` and was stopped before it listed, by a
+/// kill or a full disk, which no command would do, and returns it. None where `dir` holds no such
+/// VM. An error where a file of the VM's is missing, with the list as it was; and where that create
+/// was asked for another VM than this one, `asked`: the VM found is on the list then, but a script
+/// that goes on would take it for the one it asked for.
+fn finish_left(
+    name: &str,
+    asked: &str,
+    dir: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Option<Vm>> {
+    if !steps::is_file(dir.join(CONFIG_FILE)) {
+        return Ok(None);
+    }
+    let Some(marker) = left_by_interrupted(dir) else {
+        return Ok(None);
+    };
+    let Ok(vm) = Vm::load(dir) else {
+        return Ok(None);
+    };
+    if vm.name() != name || listed_as(dir)?.is_some() {
+        return Ok(None);
+    }
+    let made = || {
         format!(
-            "{name} is made, in {}, but is not on the list of VMs",
+            "{name} was made in {} by a create that was stopped before it put it on the list of VMs",
             paths::tilde(dir)
         )
-    })?;
-    progress("done");
-    Ok(vm)
+    };
+    // Its start makes these where they are gone and its macOS needs them, and not every VM has them.
+    let made_at_a_start = [vm.aux_trimmed(), vm.ambrosia_config()];
+    if let Some(gone) = vm
+        .files()
+        .iter()
+        .find(|f| !made_at_a_start.contains(f) && !steps::is_file(f))
+    {
+        bail!(
+            "{}, and its {} is not there, so it can't be used: delete that folder, and create \
+             {name} again",
+            made(),
+            paths::tilde(gone)
+        );
+    }
+    let taken = Claim {
+        made: false,
+        marker,
+    };
+    let (asked_then, macos) = taken.says()?;
+    let found = described(&vm, &macos);
+    let said = made();
+    list(name, dir, taken, progress)?;
+    if asked_then == asked {
+        progress(FINISHED);
+        return Ok(Some(vm));
+    }
+    bail!(
+        "{said}. It is on the list now: {found}. That create was asked for something other than this \
+         one is, and nothing was made anew: reims-ctl delete {name} deletes the VM that is there, \
+         and a create after it makes the one you ask for"
+    )
+}
+
+/// `vm`, of the release `macos` where that is known, in a few words.
+fn described(vm: &Vm, macos: &str) -> String {
+    let c = &vm.config;
+    let kind = match c.profile {
+        Profile::VmappleArm64 => "an arm64 VM",
+        Profile::Q35X86_64 => "an x86-64 VM",
+    };
+    let of = match macos {
+        "" => String::new(),
+        macos => format!(" of macOS {macos}"),
+    };
+    let disk = c.disk_format.guest_bytes(&vm.disk());
+    let disk = disk.map_or(String::new(), |b| format!(" with a disk of {}", gib(b)));
+    let memory = gib(c.memory_mib << 20);
+    format!("{kind}{of}{disk}, {} CPUs and {memory} of memory", c.cpus)
 }
 
 /// Makes an arm64 VM: macOS restored from the spec's IPSW onto a new raw disk.
 fn create_vmapple(
     spec: Spec,
+    asked: &str,
     progress: &mut dyn FnMut(&str),
     restorer: &dyn Restorer,
     cancel: &std::sync::atomic::AtomicBool,
@@ -1119,6 +1318,15 @@ fn create_vmapple(
     // Held until the directory of a failed restore is gone, which the interface waits for as it
     // quits.
     let _busy = restore::RUNNING.one();
+    if let Some(DiskSource::Existing { path, mode }) = spec.disk.clone() {
+        if spec.ipsw.is_some() {
+            bail!(
+                "an arm64 VM is made from an IPSW or as a copy of another app's VM: give --ipsw or \
+                 --disk, not both"
+            );
+        }
+        return copy_vmapple(spec, asked, &path, mode, progress, cancel);
+    }
     let Some(want) = spec.ipsw.clone() else {
         bail!(
             "an arm64 VM is made from an IPSW: give one with --ipsw, or a macOS to download, such \
@@ -1126,11 +1334,8 @@ fn create_vmapple(
         );
     };
     let size_mib = match &spec.disk {
-        None => DEFAULT_DISK_MIB,
         Some(DiskSource::New { size_mib }) => *size_mib,
-        Some(DiskSource::Existing { .. }) => {
-            bail!("an arm64 VM's disk is a new one its IPSW is restored onto, not an existing one")
-        }
+        _ => DEFAULT_DISK_MIB,
     };
     if spec.macos.is_some() || spec.installer.is_some() || spec.opencore.is_some() {
         bail!(
@@ -1138,10 +1343,11 @@ fn create_vmapple(
              for x86-64 VMs"
         );
     }
-    if spec.graphics.is_some_and(|g| g != Graphics::ReimsVgpu) {
-        bail!("an arm64 VM runs on reims-vgpu's own device, with no choice of graphics");
-    }
+    refuse_graphics(&spec)?;
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
+    if let Some(vm) = finish_left(&spec.name, asked, &dir, progress)? {
+        return Ok(vm);
+    }
     check_free(&dir)?;
     let disk = size_mib << 20;
     // Before the IPSW's download, which would be for nothing.
@@ -1219,23 +1425,167 @@ fn create_vmapple(
                 None => anyhow::anyhow!("{said}{again}"),
             }
         });
-    finish(&spec.name, &dir, taken, result, progress)
+    finish(&spec.name, asked, &dir, taken, result, progress)
+}
+
+/// Refuses another graphics device than an arm64 VM's one.
+fn refuse_graphics(spec: &Spec) -> Result<()> {
+    if spec.graphics.is_some_and(|g| g != Graphics::ReimsVgpu) {
+        bail!("an arm64 VM runs on reims-vgpu's own device, with no choice of graphics");
+    }
+    Ok(())
+}
+
+/// The folder given as the spec's disk, as another app's VM is ([`Parts`]).
+fn another_apps(spec: &Spec) -> Option<&Path> {
+    match &spec.disk {
+        Some(DiskSource::Existing { path, .. }) if steps::is_dir(path) => Some(path),
+        _ => None,
+    }
+}
+
+/// What a create says of a macOS taken over from another app, as macOS there may update itself.
+/// Whether it can here is not known, as it can't in a VM a restore made
+/// ([`crate::first_boot::NO_UPDATES`]).
+pub const UPDATE_THERE: &str = "turn off automatic updates in this macOS (System Settings, General, \
+                                Software Update): we have not tried updating it in this VM. For a \
+                                newer macOS, update the VM in the app it came from, and make a new \
+                                VM of it";
+
+/// What a create says where the disk doesn't tell the network address its macOS had.
+const NEW_ADDRESS: &str =
+    "the VM gets a new network address, as its disk doesn't say which one it had";
+
+/// Makes an arm64 VM of another app's VM at `path` ([`Parts`]): its disk and its auxiliary storage
+/// copied, with the ECID it has.
+fn copy_vmapple(
+    mut spec: Spec,
+    asked: &str,
+    path: &Path,
+    mode: ImportMode,
+    progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vm> {
+    if !steps::exists(path) {
+        bail!("{} does not exist", path.display());
+    }
+    if !steps::is_dir(path) {
+        bail!(
+            "an arm64 VM is not made from a disk alone, as macOS starts only with the files that \
+             belong to it: give the folder of the whole VM, such as Mac.utm"
+        );
+    }
+    if mode == ImportMode::InPlace {
+        bail!("another app's VM is copied, not used in place: leave out --disk-mode");
+    }
+    if spec.macos.is_some() || spec.installer.is_some() || spec.opencore.is_some() {
+        bail!("the VM has its macOS: a download, an installer and OpenCore are for x86-64 VMs");
+    }
+    refuse_graphics(&spec)?;
+    let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
+    if let Some(vm) = finish_left(&spec.name, asked, &dir, progress)? {
+        return Ok(vm);
+    }
+    check_free(&dir)?;
+    let of = || format!("can't make a VM of {}", paths::tilde(path));
+    let theirs = Parts::of(path)?;
+    let found = theirs.check().with_context(of)?;
+    let size = theirs.disk_len()?;
+    check_fits(
+        &dir,
+        size,
+        &format!("the VM's disk is {}", gib(size)),
+        PUT_ELSEWHERE,
+    )?;
+    if let Some(note) = &found.note {
+        progress(note);
+    }
+    if !theirs.others.is_empty() {
+        progress(&format!(
+            "only the disk with macOS is copied, not {}",
+            theirs.others.join(", ")
+        ));
+    }
+    spec.mac = spec.mac.or(found.mac);
+    if spec.mac.is_none() {
+        progress(NEW_ADDRESS);
+    }
+    let _awake = crate::awake::hold();
+    let taken = claim(&dir, progress)?;
+    let made = copy_parts(&spec, &theirs, &dir, progress, cancel).map_err(|e| {
+        // Stopped, it is no failure to report.
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::anyhow!(
+                "the disk's copy was stopped, and {} was not made",
+                spec.name
+            )
+        } else {
+            e.context(of())
+        }
+    });
+    let vm = finish(&spec.name, asked, &dir, taken, made, progress)?;
+    progress(UPDATE_THERE);
+    Ok(vm)
+}
+
+/// The VM in `dir` of copies of `theirs`, which are checked again: the other app may have started
+/// its VM since they were looked at.
+fn copy_parts(
+    spec: &Spec,
+    theirs: &Parts,
+    dir: &Path,
+    progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(Vm, Option<String>)> {
+    let ours = theirs.in_vm(dir);
+    progress(&format!("copying {}", file_name(&theirs.disk)));
+    theirs.copy_disk(&ours.disk, progress, cancel)?;
+    copy::file(&theirs.aux, &ours.aux, progress)?;
+    for f in [&ours.disk, &ours.aux] {
+        crate::os::make_writable(f)?;
+    }
+    let found = ours.check()?;
+    // An upgrade reads it, as a restore leaves it.
+    let identifier = dir.join(reims_restore::pipeline::MACHINE_IDENTIFIER);
+    crate::record::replace(&identifier, &ours.identifier)?;
+    let mut c = base_config(
+        spec,
+        Profile::VmappleArm64,
+        VMAPPLE_DISK.into(),
+        ImageFormat::Raw,
+    );
+    c.vmapple = Some(Vmapple {
+        aux: VMAPPLE_AUX.into(),
+        ecid: reims_restore::import::ecid(&ours.identifier)?,
+        serial: Some(crate::vm::random_serial()),
+    });
+    let macos = format!("{} ({})", found.version, found.build);
+    progress(&format!("the VM has macOS {macos}"));
+    let vm = Vm {
+        dir: dir.to_path_buf(),
+        config: c,
+    };
+    Ok((vm, Some(macos)))
 }
 
 /// Moves the log of the failed restore in `dir`, which goes, into the restore logs' directory
 /// for `name` ([`restore::logs_dir`]), replacing an earlier failure's; that directory, if the
 /// log was there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a log, which no power cut's loss is told of"
+)]
 fn keep_restore_log(dir: &Path, name: &str) -> Option<PathBuf> {
     let log = dir.join(restore::LOG);
-    if !log.is_file() {
+    if !steps::is_file(&log) {
         return None;
     }
     let to = restore::logs_dir().join(name);
-    let _ = std::fs::remove_dir_all(&to);
-    std::fs::create_dir_all(&to).ok()?;
+    let _ = steps::remove_dir_all(&to);
+    steps::create_dir_all(&to).ok()?;
     let dest = to.join(restore::LOG);
     if std::fs::rename(&log, &dest).is_err() {
-        std::fs::copy(&log, &dest).ok()?;
+        steps::copy(&log, &dest).ok()?;
     }
     Some(to)
 }
@@ -1255,7 +1605,7 @@ fn make_vmapple(
     progress: &mut dyn FnMut(&str),
     restorer: &dyn Restorer,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vm> {
+) -> Result<(Vm, Option<String>)> {
     let request = restore::Request {
         ipsw,
         dir,
@@ -1263,7 +1613,7 @@ fn make_vmapple(
     };
     let restored = restorer.restore(&request, progress, cancel)?;
     for f in [VMAPPLE_DISK, VMAPPLE_AUX] {
-        if !dir.join(f).is_file() {
+        if !steps::is_file(dir.join(f)) {
             bail!("the restore left no {f} in {}", dir.display());
         }
     }
@@ -1278,14 +1628,13 @@ fn make_vmapple(
         ecid: restored.ecid,
         serial: Some(crate::vm::random_serial()),
     });
-    progress(&format!(
-        "restored macOS {} ({})",
-        restored.version, restored.build
-    ));
-    Ok(Vm {
+    let macos = format!("{} ({})", restored.version, restored.build);
+    progress(&format!("restored macOS {macos}"));
+    let vm = Vm {
         dir: dir.to_path_buf(),
         config: c,
-    })
+    };
+    Ok((vm, Some(macos)))
 }
 
 /// Marks a directory a VM is being made in, until its vm.toml is written. The create holds a
@@ -1302,7 +1651,37 @@ struct Claim {
     /// ends, however it ends (flock on Unix, LockFileEx on Windows, on a descriptor or handle no
     /// child keeps past its exec). On Unix a child forked meanwhile by another thread holds the
     /// lock on until it execs, which [`left_by_interrupted`] waits out.
-    _marker: std::fs::File,
+    marker: std::fs::File,
+}
+
+impl Claim {
+    /// Has the marker say what the create was `asked` for ([`asked_for`]), and the release of the
+    /// `macos` it made.
+    fn say(&self, asked: &str, macos: Option<&str>) -> Result<()> {
+        use std::io::{Seek, Write};
+        let mut marker = &self.marker;
+        let text = format!("{asked}\n{}\n", macos.unwrap_or_default());
+        steps::step("write", CREATING)
+            .and_then(|()| marker.rewind())
+            .and_then(|()| marker.write_all(text.as_bytes()))
+            .and_then(|()| reims_restore::sys::synced(marker))
+            .with_context(|| format!("write {CREATING} in the VM's directory"))
+    }
+
+    /// What [`Claim::say`] wrote: empty where a create was stopped before it.
+    fn says(&self) -> Result<(String, String)> {
+        use std::io::Seek;
+        let (mut marker, mut text) = (&self.marker, String::new());
+        steps::step("read", CREATING)
+            .and_then(|()| marker.rewind())
+            .and_then(|()| marker.read_to_string(&mut text))
+            .with_context(|| format!("read {CREATING} in the VM's directory"))?;
+        let mut lines = text.lines().map(str::to_owned);
+        Ok((
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+        ))
+    }
 }
 
 /// The marker of what an interrupted create left in `dir`, locked: `None` where `dir` holds no
@@ -1321,11 +1700,7 @@ fn left_and_locked(
     dir: &Path,
     mut lock: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
 ) -> Option<std::fs::File> {
-    let marker = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.join(CREATING))
-        .ok()?;
+    let marker = steps::open_rw(dir.join(CREATING)).ok()?;
     let taken = lock(&marker);
     matches!(taken, Ok(true)).then_some(marker)
 }
@@ -1353,30 +1728,32 @@ fn leftover(dir: &Path) -> Result<Option<std::fs::File>> {
 /// Where the registry can't be read, it may name it, and `dir` is taken to hold one, said with
 /// the read's error; a registry that doesn't exist (a host's first create) names none.
 fn vm_in(dir: &Path) -> Option<String> {
-    if std::fs::symlink_metadata(dir.join(CONFIG_FILE)).is_ok() {
+    if steps::symlink_metadata(dir.join(CONFIG_FILE)).is_ok() {
         return Some(format!("it holds a VM, its {CONFIG_FILE}"));
     }
-    let reg = match Registry::load() {
-        Ok(reg) => reg,
-        Err(e) => {
-            return Some(format!(
-                "it may hold a VM: the list of VMs can't be read ({e:#})"
-            ));
-        }
-    };
-    let real = std::fs::canonicalize(dir).ok();
-    let same = |e: &&Entry| {
-        let theirs = std::fs::canonicalize(&e.dir).ok();
+    match listed_as(dir) {
+        Ok(name) => name.map(|name| format!("it holds the VM {name}")),
+        Err(e) => Some(format!(
+            "it may hold a VM: the list of VMs can't be read ({e:#})"
+        )),
+    }
+}
+
+/// The name of the VM whose directory `dir` is, on the list of VMs.
+fn listed_as(dir: &Path) -> Result<Option<String>> {
+    let reg = Registry::load()?;
+    let real = steps::canonicalize(dir).ok();
+    let same = |e: &Entry| {
+        let theirs = steps::canonicalize(&e.dir).ok();
         e.dir == dir || (real.is_some() && theirs == real)
     };
-    let named = reg.vms.iter().find(same)?;
-    Some(format!("it holds the VM {}", named.name))
+    Ok(reg.vms.into_iter().find(same).map(|e| e.name))
 }
 
 /// Refuses `dir` for a new VM where it holds anything but what an interrupted create left,
 /// which [`claim`] removes.
 fn check_free(dir: &Path) -> Result<()> {
-    if !dir.exists() || std::fs::read_dir(dir)?.next().is_none() || leftover(dir)?.is_some() {
+    if !steps::exists(dir) || steps::read_dir(dir)?.next().is_none() || leftover(dir)?.is_some() {
         return Ok(());
     }
     Err(not_empty(dir))
@@ -1384,7 +1761,7 @@ fn check_free(dir: &Path) -> Result<()> {
 
 /// The largest file a FAT file system holds: 4 GiB less a byte, as its directory entries give a
 /// file's length in 32 bits. exFAT's is 16 EiB.
-const FAT_LARGEST: u64 = u32::MAX as u64;
+pub const FAT_LARGEST: u64 = u32::MAX as u64;
 
 /// The least an offline installer's download takes, as the create form says ("13 to 20 GB",
 /// tui.rs): past what FAT holds in one file.
@@ -1441,7 +1818,7 @@ fn file_system(dir: &Path) -> Option<String> {
     if let Some(fs) = tests::given_file_system(dir) {
         return Some(fs);
     }
-    copy::file_system_of(dir.ancestors().find(|p| p.exists())?)
+    copy::file_system_of(dir.ancestors().find(|p| steps::exists(p))?)
 }
 
 /// Refuses `dir` for a VM whose disk can grow past what its file system holds in a file
@@ -1469,6 +1846,13 @@ fn check_disk_fits(spec: &Spec, dir: &Path, foreign: Option<&Foreign>) -> Result
     match &spec.disk {
         Some(DiskSource::New { size_mib }) => {
             let size = *size_mib << 20;
+            if size > crate::new_disk::LARGEST {
+                bail!(
+                    "a {} disk is too large: the largest QEMU opens is {}",
+                    gib(size),
+                    gib(crate::new_disk::LARGEST)
+                );
+            }
             check_fits(
                 dir,
                 size,
@@ -1480,7 +1864,7 @@ fn check_disk_fits(spec: &Spec, dir: &Path, foreign: Option<&Foreign>) -> Result
             path,
             mode: ImportMode::Copy,
         }) => {
-            let len = std::fs::metadata(path)
+            let len = steps::metadata(path)
                 .with_context(|| format!("read {}", path.display()))?
                 .len();
             let format = ImageFormat::detect(path)?;
@@ -1516,7 +1900,7 @@ pub fn check_image_fits(path: &Path, format: ImageFormat) -> Result<()> {
     }
     let (Some(dir), Ok(m), Ok(guest)) = (
         path.parent(),
-        std::fs::metadata(path),
+        steps::metadata(path),
         format.guest_bytes(path),
     ) else {
         return Ok(());
@@ -1799,11 +2183,11 @@ fn convert_disk(
     let args = ["convert", "-p", "-f", f.format.as_str(), "-O", "qcow2"];
     let go = || !cancel.load(std::sync::atomic::Ordering::SeqCst);
     if let Err(e) = convert_told(&f.img, &args, &src, &part, &doing, &of, progress, &go) {
-        let _ = std::fs::remove_file(&part);
+        let _ = steps::remove_file(&part);
         return Err(e);
     }
     if let Err(e) = crate::os::rename_held(&part, &dst, crate::os::HELD_FILE) {
-        let _ = std::fs::remove_file(&part);
+        let _ = steps::remove_file(&part);
         return Err(e).with_context(|| format!("rename {}", part.display()));
     }
     Ok((PathBuf::from(name), ImageFormat::Qcow2))
@@ -1823,15 +2207,15 @@ fn gib(bytes: u64) -> String {
 /// error, if any.
 pub fn empty(dir: &Path, keep: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
     let mut first = Ok(());
-    for e in std::fs::read_dir(dir)? {
+    for e in steps::read_dir(dir)? {
         let removed = e.and_then(|e| {
             if keep == Some(e.file_name().as_os_str()) {
                 return Ok(());
             }
             if e.file_type()?.is_dir() {
-                std::fs::remove_dir_all(e.path())
+                steps::remove_dir_all(e.path())
             } else {
-                std::fs::remove_file(e.path())
+                steps::remove_file(e.path())
             }
         });
         if first.is_ok() {
@@ -1855,16 +2239,16 @@ fn not_empty(dir: &Path) -> anyhow::Error {
 fn make_dir(dir: &Path) -> std::io::Result<bool> {
     let made = |d: &Path| match crate::os::create_private_dir(d) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && steps::is_dir(d) => Ok(false),
         Err(e) => Err(e),
     };
     let vms = paths::default_vms_dir();
     if dir.starts_with(&vms) {
-        std::fs::create_dir_all(paths::data_dir())?;
+        steps::create_dir_all(paths::data_dir())?;
         made(&vms)?;
     }
     if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
+        steps::create_dir_all(parent)?;
     }
     made(dir)
 }
@@ -1877,7 +2261,17 @@ fn make_dir(dir: &Path) -> std::io::Result<bool> {
 /// create's download carries on.
 fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
     let made = make_dir(dir).with_context(|| format!("create {}", dir.display()))?;
-    if std::fs::read_dir(dir)?.next().is_some() {
+    let claimed = claim_made(dir, made, progress);
+    if made && claimed.is_err() {
+        // Nothing is in it, or another create's marker, by which it stays.
+        let _ = steps::remove_dir(dir);
+    }
+    claimed
+}
+
+/// [`claim`], of a directory that is there, whether that `made` it.
+fn claim_made(dir: &Path, made: bool, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
+    if steps::read_dir(dir)?.next().is_some() {
         let Some(marker) = leftover(dir)? else {
             return Err(not_empty(dir));
         };
@@ -1892,26 +2286,21 @@ fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
         empty(dir, Some(CREATING.as_ref())).context(what)?;
         return Ok(Claim {
             made: false,
-            _marker: marker,
+            marker,
         });
     }
     // Of two creates that both found it empty, the second finds the first's mark, or, where it
     // took the mark for a leftover before the first locked it, the first finds it locked.
-    let marker = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(dir.join(CREATING))
-        .map_err(|_| not_empty(dir))?;
+    let marker = steps::create_new(dir.join(CREATING)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => not_empty(dir),
+        _ => anyhow::Error::from(e).context(format!("write in {}", dir.display())),
+    })?;
     // A filesystem that takes no lock leaves the marker unlocked, and a later create finds the
     // directory taken.
     if let Err(std::fs::TryLockError::WouldBlock) = marker.try_lock() {
         return Err(not_empty(dir));
     }
-    Ok(Claim {
-        made,
-        _marker: marker,
-    })
+    Ok(Claim { made, marker })
 }
 
 /// The version of the macOS `asked` names, as `--macos` takes it, without a download: a number
@@ -2023,7 +2412,7 @@ fn image_beside(disk: &Path) -> Option<PathBuf> {
     ["opencore.qcow2", "opencore.img"]
         .into_iter()
         .map(|n| dir.join(n))
-        .find(|p| p.is_file())
+        .find(|p| steps::is_file(p))
 }
 
 /// The Mac macOS on an existing disk ran on, where the create is given no image: the image beside
@@ -2096,9 +2485,9 @@ fn hold_source(spec: &Spec, progress: &mut dyn FnMut(&str)) -> Result<Option<cra
     else {
         return Ok(None);
     };
-    let disk = std::fs::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
+    let disk = steps::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
     let whether = format!("a VM runs on {}", paths::tilde(&disk));
-    let on_it = |vm: &Vm| std::fs::canonicalize(vm.disk()).is_ok_and(|theirs| theirs == disk);
+    let on_it = |vm: &Vm| steps::canonicalize(vm.disk()).is_ok_and(|theirs| theirs == disk);
     let running = || {
         crate::runtime::other_using(None, &whether, |vm| {
             on_it(vm) && crate::runtime::running(vm)
@@ -2148,10 +2537,10 @@ fn refuse_locked(disk: &Path) -> Result<()> {
 /// The VM of those reims-ctl has whose disk `disk` is, by name: an error where that can't be
 /// told ([`crate::runtime::other_using`]).
 fn vm_with_disk(disk: &Path) -> Result<Option<String>> {
-    let disk = std::fs::canonicalize(disk).with_context(|| format!("read {}", disk.display()))?;
+    let disk = steps::canonicalize(disk).with_context(|| format!("read {}", disk.display()))?;
     let whether = format!("{} is a VM's disk", paths::tilde(&disk));
     crate::runtime::other_using(None, &whether, |vm| {
-        std::fs::canonicalize(vm.path(&vm.config.disk)).is_ok_and(|theirs| theirs == disk)
+        steps::canonicalize(vm.path(&vm.config.disk)).is_ok_and(|theirs| theirs == disk)
     })
 }
 
@@ -2198,9 +2587,9 @@ fn make_q35(
     // The disk.
     let (disk, disk_format) = match spec.disk.clone() {
         Some(DiskSource::New { size_mib }) => {
-            progress("creating the disk");
             // With no QEMU here the VM would not start.
             install::qemu_img(Profile::Q35X86_64)?;
+            progress("creating the disk");
             crate::new_disk::make(&dir.join("disk.qcow2"), size_mib << 20)?;
             (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
         }
@@ -2328,7 +2717,7 @@ fn import_disk(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(PathBuf, ImageFormat)> {
     check_disk_file(src)?;
-    let src = std::fs::canonicalize(src)?;
+    let src = steps::canonicalize(src)?;
     let format = ImageFormat::detect(&src)?;
     Ok(match mode {
         ImportMode::InPlace => (src, format),
@@ -2362,16 +2751,16 @@ fn import_disk(
 /// Refuses a disk to give a VM that is no file: a folder, as another program's VM is, a device, or
 /// nothing.
 fn check_disk_file(path: &Path) -> Result<()> {
-    if path.is_dir() {
+    if steps::is_dir(path) {
         bail!(
             "the disk {} is a folder: give the disk image in it",
             path.display()
         );
     }
-    if !path.exists() {
+    if !steps::exists(path) {
         bail!("the disk {} does not exist", path.display());
     }
-    if !path.is_file() {
+    if !steps::is_file(path) {
         bail!("the disk {} is no file: give a disk image", path.display());
     }
     Ok(())
@@ -2382,12 +2771,13 @@ fn check_disk_file(path: &Path) -> Result<()> {
 /// which QEMU reads as the raw image an installer is.
 pub fn check_installer(path: &Path) -> Result<()> {
     let p = path.display();
-    if !path.exists() {
+    if !steps::exists(path) {
         bail!("the installer {p} does not exist");
     }
     let mut magic = Vec::new();
-    if !path.is_dir() {
-        std::fs::File::open(path)
+    let folder = steps::is_dir(path);
+    if !folder {
+        steps::open(path)
             .and_then(|f| f.take(4).read_to_end(&mut magic))
             .with_context(|| format!("open {p}"))?;
     }
@@ -2402,7 +2792,7 @@ pub fn check_installer(path: &Path) -> Result<()> {
         }
         b"xar!" => "a package",
         b"PK\x03\x04" => "a zip archive",
-        _ if !path.is_dir() => return Ok(()),
+        _ if !folder => return Ok(()),
         _ if path.extension().is_some_and(|e| e == "app") => "an app",
         _ => "a folder",
     };
@@ -2419,7 +2809,7 @@ pub const INSTALLER_COPY: &str = "installer.img";
 /// 512-byte trailer starting `koly`. A read/write DMG (UDRW) has none: it is a raw image.
 pub fn is_dmg(p: &Path) -> Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(p).with_context(|| format!("open {}", p.display()))?;
+    let mut f = steps::open(p).with_context(|| format!("open {}", p.display()))?;
     let len = f.metadata()?.len();
     if len < 512 {
         return Ok(false);
@@ -2476,7 +2866,7 @@ fn installer_media_until(
     let _awake = crate::awake::hold();
     let converted = convert_dmg(src, &part, progress, cancel);
     if let Err(e) = converted {
-        let _ = std::fs::remove_file(&part);
+        let _ = steps::remove_file(&part);
         let e = format!("{e:#}");
         // qemu-img's warning names the compression: "dmg-lzfse module is missing", "chunks
         // of unknown type".
@@ -2493,7 +2883,7 @@ fn installer_media_until(
     // The rename can still fail, on Windows where the VM started during the conversion: the
     // part is removed then.
     if let Err(e) = crate::os::rename_held(&part, &img, crate::os::HELD_FILE) {
-        let _ = std::fs::remove_file(&part);
+        let _ = steps::remove_file(&part);
         return Err(e).with_context(|| format!("rename {}", part.display()));
     }
     Ok(PathBuf::from(INSTALLER_COPY))
@@ -2509,10 +2899,10 @@ fn installer_part(dir: &Path) -> PathBuf {
 /// within the last day stays: another reims-ctl may be writing it, and takes minutes.
 pub fn tidy_installer_part(dir: &Path) {
     let part = installer_part(dir);
-    let written = std::fs::metadata(&part).and_then(|m| m.modified());
+    let written = steps::metadata(&part).and_then(|m| m.modified());
     let old = |t: std::time::SystemTime| t.elapsed().is_ok_and(|e| e.as_secs() > 24 * 60 * 60);
     if written.is_ok_and(old) {
-        let _ = std::fs::remove_file(&part);
+        let _ = steps::remove_file(&part);
     }
 }
 
@@ -2557,6 +2947,10 @@ fn convert_dmg(
 /// with its image still in the host's memory, so the image is written to its disk before this says
 /// it is there: a person can delete the original at once.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a disk's conversion, which `go` ends"
+)]
 pub(crate) fn convert_told(
     img: &Path,
     args: &[&str],
@@ -2568,6 +2962,7 @@ pub(crate) fn convert_told(
     go: &dyn Fn() -> bool,
 ) -> Result<()> {
     use std::sync::mpsc::RecvTimeoutError;
+    steps::step("qemu-img convert", src)?;
     let mut cmd = Command::new(img);
     cmd.args(args)
         .arg(src)
@@ -2640,9 +3035,7 @@ pub(crate) fn convert_told(
     if !status.success() {
         bail!("qemu-img failed: {}", err.trim());
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(dst)
+    steps::open_to_write(dst)
         .and_then(|f| reims_restore::sys::synced(&f))
         .with_context(|| format!("sync {}", dst.display()))
 }
@@ -2673,12 +3066,12 @@ fn raw_size(img: &Path, src: &Path) -> Option<u64> {
 pub fn firmware_beside(opencore: &Path) -> Option<(PathBuf, PathBuf)> {
     let dir = opencore.parent()?;
     let (code, vars) = (dir.join("OVMF_CODE.fd"), dir.join("OVMF_VARS.fd"));
-    (code.is_file() && vars.is_file()).then_some((code, vars))
+    (steps::is_file(&code) && steps::is_file(&vars)).then_some((code, vars))
 }
 
 /// The OVMF beside `opencore`, an OpenCore image of the user's, or why there is none.
 fn own_firmware(opencore: &Path) -> Result<(PathBuf, PathBuf)> {
-    if !opencore.is_file() {
+    if !steps::is_file(opencore) {
         bail!("the OpenCore image {} does not exist", opencore.display());
     }
     firmware_beside(opencore).with_context(|| {
@@ -2692,8 +3085,9 @@ fn own_firmware(opencore: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use reims_restore::sys::steps::Turns;
     #[cfg(unix)]
     use std::time::Instant;
 
@@ -2928,6 +3322,44 @@ mod tests {
         assert_eq!(asked_of(X86, laid(8, 1)).unwrap(), (8, None));
     }
 
+    /// On a host with two kinds of cores a new arm64 VM, which is emulated there, gets as many vCPUs
+    /// as there are performance cores, but 6 where those are fewer, and never more than an x86-64 VM,
+    /// whose count stays the performance cores and half the others; nor more than this process may
+    /// run on. A count someone names is kept. With cores of one kind, or unknown, it has a vCPU for
+    /// each core of an x86-64 VM's.
+    #[test]
+    fn a_new_emulated_vm_gets_the_performance_cores() {
+        use Profile::{Q35X86_64 as X86, VmappleArm64 as Arm};
+        // Performance and efficiency cores, the CPUs to run on, an x86-64 VM's vCPUs, an arm64's.
+        for (performance, efficiency, logical, x86, arm) in [
+            (6, 8, 20, 10, 6),
+            (8, 16, 24, 16, 8),
+            (2, 8, 12, 6, 6),
+            (4, 8, 16, 8, 6),
+            (6, 10, 16, 11, 6),
+            (2, 4, 8, 4, 4),
+            (1, 4, 5, 3, 3),
+            (18, 8, 26, 16, 16),
+            (8, 16, 4, 4, 4),
+            (0, 8, 8, 8, 8),
+            (6, 0, 6, 6, 6),
+        ] {
+            let cores = HostCores {
+                performance,
+                efficiency,
+            };
+            on_a_host_of(cores, logical, 65536);
+            let got = (cpus_of(X86, None, None), cpus_of(Arm, None, None));
+            assert_eq!(got, ((x86, None), (arm, None)), "{cores:?} on {logical}");
+            assert_eq!(cpus_of(Arm, Some(10), None), (10, None));
+            let said = cores_help(Arm);
+            assert!(said.ends_with(&format!("we recommend {arm}.")), "{said}");
+        }
+        assert_eq!(emulated_cores_for(16, Some(one_kind_of(8))), 8);
+        assert_eq!(emulated_cores_for(16, None), 8);
+        assert_eq!(emulated_cores_for(8, None), 4);
+    }
+
     /// A form's layout changes a VM's settings only where it is another than the one they give it:
     /// its threads twice as many keep the cores and double the vCPUs, and back. They are named
     /// where they were changed, or where the new count alone would be laid out in another way.
@@ -3046,6 +3478,70 @@ mod tests {
         assert_eq!(cores_unit(), "up to 14");
         let said = cores_help(Profile::Q35X86_64);
         assert!(said.ends_with("we recommend 10."), "{said}");
+    }
+
+    /// What a new VM gets is never too much, whatever the computer has. More than that is where it
+    /// leaves under 16 GiB, 17 beside a VM that QEMU emulates.
+    #[test]
+    fn a_vms_memory_leaves_the_computer_enough_or_a_note_says_what() {
+        let gib = |n: u64| n << 10;
+        for n in 4..=512 {
+            let host = gib(n) - 700;
+            for emulated in [false, true] {
+                assert_eq!(
+                    memory_left_of(default_memory_of(host), host, emulated),
+                    None
+                );
+            }
+        }
+        // The computer's memory as its system counts it, the VM's, and what is said to be left.
+        for (host, vm, left) in [
+            (gib(8), 4, None),
+            (gib(8), 6, Some(2)),
+            (gib(16), 8, None),
+            (gib(16), 10, Some(6)),
+            (gib(16), 16, Some(0)),
+            (gib(16), 32, Some(0)),
+            // Linux on 32 GB, some of which the firmware keeps: a user's VM of 16 GB made it swap.
+            (31_950, 15, None),
+            (31_950, 16, Some(15)),
+            // A Mac's 32 GB are all counted.
+            (gib(32), 16, None),
+            (gib(32), 18, Some(14)),
+            (gib(64), 48, None),
+            (gib(64), 50, Some(14)),
+            (gib(128), 96, None),
+            (gib(128), 120, Some(8)),
+        ] {
+            let said = memory_left_of(gib(vm), host, false).map(|m| m / 1024);
+            assert_eq!(said, left, "{vm} GB of {host} MiB");
+        }
+        assert_eq!(memory_left_of(gib(48), gib(64), true), Some(gib(16)));
+        assert_eq!(memory_left_of(gib(47), gib(64), true), None);
+    }
+
+    /// The line a create, a `set` and a start say, and the form's few words.
+    #[test]
+    fn memory_that_leaves_too_little_is_told_in_a_line() {
+        let eight = HostCores {
+            performance: 8,
+            efficiency: 0,
+        };
+        on_a_host_of(eight, 16, 31_950);
+        let told = |gb: u64| memory_note(gb << 10, Profile::Q35X86_64);
+        assert_eq!(told(15), None);
+        assert_eq!(
+            told(16).as_deref(),
+            Some(
+                "16 GB for this VM leaves 15 GB for everything else on this computer. If it gets \
+                 slow, give the VM less."
+            )
+        );
+        assert!(told(32).is_some_and(|n| n.starts_with("32 GB for this VM leaves nothing for ")));
+        assert_eq!(
+            memory_short(16 << 10, Profile::Q35X86_64).as_deref(),
+            Some("That leaves 15 GB for everything else.")
+        );
     }
 
     /// Cores that are not known give half the logical CPUs, at least 2 and at most 8.
@@ -3250,8 +3746,8 @@ mod tests {
             r#"{"event":"done","result":{"installer":{"version":"10.15.7"},"image":"/x.img"}}"#;
         let script = format!(
             "#!/bin/sh\nif [ \"$2 $3\" = 'online-installer list' ]; then echo '{list}'; exit; fi\n\
-             touch '{}'\necho '{done}'\n",
-            downloaded.display()
+             touch {}\necho '{done}'\n",
+            crate::testenv::sh(&downloaded)
         );
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -3311,14 +3807,14 @@ mod tests {
 
     /// Has each directory of `dirs`, and every one below it, on the file system the host names
     /// as given, for [`file_system`], until the guard returned drops.
-    fn on_file_system(dirs: &[(&Path, &str)]) -> GivenFileSystems {
+    pub(crate) fn on_file_system(dirs: &[(&Path, &str)]) -> GivenFileSystems {
         let given = dirs.iter().map(|(d, fs)| (d.to_path_buf(), fs.to_string()));
         FILE_SYSTEMS.with(|g| *g.borrow_mut() = given.collect());
         GivenFileSystems
     }
 
     /// Ends what [`on_file_system`] gave as it drops.
-    struct GivenFileSystems;
+    pub(crate) struct GivenFileSystems;
 
     impl Drop for GivenFileSystems {
         fn drop(&mut self) {
@@ -3422,9 +3918,9 @@ mod tests {
         let wrote = env.root.join("wrote");
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in\ninfo) echo '{{\"virtual-size\": {}}}' ;;\n\
-             *) touch '{}' ;;\nesac\n",
+             *) touch {} ;;\nesac\n",
             8u64 << 30,
-            wrote.display()
+            crate::testenv::sh(&wrote)
         );
         crate::testenv::program(&bin.join("qemu-img"), &script);
         env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
@@ -3459,7 +3955,7 @@ mod tests {
         use crate::host::{Arch, Os};
         let env = crate::testenv::Env::new("create-fat");
         let ran = env.root.join("ran");
-        let script = format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display());
+        let script = format!("#!/bin/sh\ntouch {}\nexit 1\n", crate::testenv::sh(&ran));
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
         let (stick, dir) = (env.root.join("stick"), env.root.join("stick/t"));
@@ -3638,26 +4134,26 @@ mod tests {
             asked: env.root.join("asked"),
         };
         let script = r#"#!/bin/sh
-printf '%s\n' "$@" >> 'ASKED'
+printf '%s\n' "$@" >> ASKED
 case "$1" in
 info)
-  if [ "$2" = --backing-chain ] && [ -f 'MISSING' ]; then cat 'MISSING' >&2; exit 1; fi
-  [ -f 'INFO' ] && cat 'INFO' ;;
-measure) [ -f 'MEASURE' ] && printf '{"required": %s}\n' "$(cat 'MEASURE')" ;;
+  if [ "$2" = --backing-chain ] && [ -f MISSING ]; then cat MISSING >&2; exit 1; fi
+  [ -f INFO ] && cat INFO ;;
+measure) [ -f MEASURE ] && printf '{"required": %s}\n' "$(cat MEASURE)" ;;
 convert)
   eval "dst=\${$#}"
   printf 'QFI\373' > "$dst"
   printf '    (0.00/100%%)\r'
-  [ -f 'HOLD' ] && exec sleep 60
+  [ -f HOLD ] && exec sleep 60
   printf '    (50.00/100%%)\r    (100.00/100%%)\r\n' ;;
 *) exit 1 ;;
 esac
 "#
-        .replace("ASKED", &q.asked.display().to_string())
-        .replace("INFO", &q.info.display().to_string())
-        .replace("MEASURE", &q.measure.display().to_string())
-        .replace("HOLD", &q.hold.display().to_string())
-        .replace("MISSING", &q.missing.display().to_string());
+        .replace("ASKED", &crate::testenv::sh(&q.asked))
+        .replace("INFO", &crate::testenv::sh(&q.info))
+        .replace("MEASURE", &crate::testenv::sh(&q.measure))
+        .replace("HOLD", &crate::testenv::sh(&q.hold))
+        .replace("MISSING", &crate::testenv::sh(&q.missing));
         crate::testenv::program(&q.img, &script);
         env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
         q
@@ -3678,7 +4174,6 @@ esac
 
     /// An OpenCore image to give a create, with the OVMF beside it, so that it runs no
     /// reims-util.
-    #[cfg(unix)]
     fn given_opencore(env: &crate::testenv::Env) -> PathBuf {
         use crate::opencore::tests::{image, plist, qcow2};
         let given = env.root.join("given");
@@ -3713,7 +4208,6 @@ esac
     }
 
     /// The spec of an x86-64 VM `name`, in `dir`, of the existing `disk` used by `mode`.
-    #[cfg(unix)]
     fn existing(name: &str, dir: &Path, disk: &Path, mode: ImportMode) -> Spec {
         Spec {
             dir: Some(dir.to_path_buf()),
@@ -3850,7 +4344,7 @@ esac
         let env = crate::testenv::Env::new("create-no-convert");
         let q = fake_qemu_img(&env);
         let ran = env.root.join("ran");
-        let script = format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display());
+        let script = format!("#!/bin/sh\ntouch {}\nexit 1\n", crate::testenv::sh(&ran));
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
         let disk = env.root.join("disk.img");
@@ -4320,12 +4814,13 @@ esac
         udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
         std::fs::write(&dmg, &udif).unwrap();
         let util = env.root.join("reims-util");
-        let done = format!(
-            r#"{{"event":"done","result":{{"title":"macOS Big Sur 11","image":"{}"}}}}"#,
-            dmg.display()
-        );
+        let done = serde_json::json!({ "event": "done", "result": {
+            "title": "macOS Big Sur 11", "image": dmg } });
         let step = r#"{"event":"step","message":"Downloading macOS"}"#;
-        crate::testenv::program(&util, &format!("#!/bin/sh\necho '{step}'\necho '{done}'\n"));
+        // The image's path is in it, whatever letters that has.
+        let done = crate::testenv::sh_text(&done.to_string());
+        let script = format!("#!/bin/sh\necho '{step}'\nprintf '%s\\n' {done}\n");
+        crate::testenv::program(&util, &script);
         env.set("REIMS_CTL_UTIL", &util);
         let disk = env.root.join("disk.qcow2");
         std::fs::write(&disk, b"QFI\xfb").unwrap();
@@ -4663,11 +5158,11 @@ esac
         std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
         let util = env.root.join("reims-util");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\n\
-             while [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\n\
+             while [ \"$1\" != -o ]; do shift; done\ncp {made} \"$2\"\n\
              echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-            args = args.display(),
-            made = made.display(),
+            args = crate::testenv::sh(&args),
+            made = crate::testenv::sh(&made),
         );
         let util = crate::testenv::program(&util, &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -4769,9 +5264,9 @@ esac
         let made = env.root.join("made.qcow2");
         std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
         let script = format!(
-            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp {made} \"$2\"\n\
              echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-            made = made.display(),
+            made = crate::testenv::sh(&made),
         );
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -4805,9 +5300,9 @@ esac
         let made = env.root.join("made.qcow2");
         std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
         let script = format!(
-            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp {made} \"$2\"\n\
              echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-            made = made.display(),
+            made = crate::testenv::sh(&made),
         );
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -4903,7 +5398,7 @@ esac
             arch: crate::host::Arch::X86_64,
         };
         std::fs::create_dir_all(mac.pidfile().parent().unwrap()).unwrap();
-        let mut qemu = crate::runtime::test_qemu(&mac.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&mac.pidfile());
         let e = create(spec(), linux, &mut |_| {}).unwrap_err().to_string();
         let _ = qemu.kill();
         let _ = qemu.wait();
@@ -5054,8 +5549,8 @@ esac
         let util = env.root.join("reims-util");
         let done = r#"{"event":"done","result":{"title":"macOS Tahoe 26","image":"/x.dmg"}}"#;
         let script = format!(
-            "#!/bin/sh\nmkdir -p '{d}' && echo theirs > '{d}/disk.qcow2'\necho '{done}'\n",
-            d = dir.display()
+            "#!/bin/sh\nmkdir -p {d} && echo theirs > {d}/disk.qcow2\necho '{done}'\n",
+            d = crate::testenv::sh(&dir)
         );
         let util = crate::testenv::program(&util, &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -5220,7 +5715,7 @@ esac
         let _ = std::fs::remove_dir_all(&d);
         let first = claim(&d, &mut |_| {}).unwrap();
         std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
-        let mut child = Some(first._marker.try_clone().unwrap());
+        let mut child = Some(first.marker.try_clone().unwrap());
         drop(first);
         let left = left_and_locked(&d, |marker| {
             let mut execs = || drop(child.take());
@@ -5257,9 +5752,9 @@ esac
         let carried = env.root.join("carried");
         let done = r#"{"event":"done","result":{"title":"macOS Tahoe 26","image":"/x.dmg"}}"#;
         let script = format!(
-            "#!/bin/sh\ntest -f '{part}' && touch '{carried}'\necho '{done}'\n",
-            part = part.display(),
-            carried = carried.display()
+            "#!/bin/sh\ntest -f {part} && touch {carried}\necho '{done}'\n",
+            part = crate::testenv::sh(&part),
+            carried = crate::testenv::sh(&carried)
         );
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
@@ -5303,12 +5798,19 @@ esac
         std::fs::write(&image, b"installer").unwrap();
         let done = serde_json::json!({ "event": "done", "result": {
             "installer": { "version": "26.6.2" }, "image": image } });
-        let script = format!("#!/bin/sh\ncat <<'END'\n{done}\nEND\n");
+        let done = crate::testenv::sh_text(&done.to_string());
+        // It makes no OpenCore image, so the create fails there, after the download and its disk.
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *opencore.qcow2*) exit 1;; esac\nprintf '%s\\n' {done}\n"
+        );
         let util = crate::testenv::program(&env.root.join("reims-util"), &script);
         env.set("REIMS_CTL_UTIL", &util);
-        // No QEMU, so the create fails at its disk, after the download.
-        let qemu = env.root.join("none").join("qemu-system-x86_64");
-        env.set("REIMS_CTL_QEMU", &qemu);
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for img in ["qemu-img", "qemu-img.exe"] {
+            std::fs::write(bin.join(img), b"").unwrap();
+        }
+        env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
         let mut spec = Spec::new("t");
         spec.profile = Some(Profile::Q35X86_64);
         spec.disk = Some(DiskSource::New { size_mib: 1024 });
@@ -5326,8 +5828,7 @@ esac
                 tried = Some(crate::downloads::delete(name).map_err(|e| e.to_string()));
             }
         });
-        let e = format!("{:#}", r.unwrap_err());
-        assert!(e.contains("is missing"), "{e}");
+        r.unwrap_err();
         let refused = tried.expect("a create that got to its disk").unwrap_err();
         assert!(refused.contains("in use"), "{refused}");
         assert!(image.exists());
@@ -5418,10 +5919,8 @@ esac
             }
             let path = crate::ipsw::dir().join(e.file_name());
             std::fs::create_dir_all(crate::ipsw::dir()).unwrap();
-            std::fs::File::create(&path)
-                .unwrap()
-                .set_len(1 << 20)
-                .unwrap();
+            let ipsw = std::fs::File::create(&path).unwrap();
+            reims_restore::sys::set_len(&ipsw, 1 << 20).unwrap();
             progress("Downloading macOS 27.2.1 (26B131): 100%");
             Ok(path)
         }
@@ -5443,6 +5942,7 @@ esac
             assert_eq!(r.disk_size, 64 << 30);
             std::fs::write(r.dir.join("disk.img.part"), b"partial").unwrap();
             std::fs::write(r.dir.join("aux.img"), b"aux").unwrap();
+            std::fs::write(r.dir.join("config.cpio"), b"patches").unwrap();
             match self {
                 Fake::Succeeds => {
                     std::fs::rename(r.dir.join("disk.img.part"), r.dir.join("disk.img")).unwrap();
@@ -5482,10 +5982,8 @@ esac
     /// An arm64 spec, with an IPSW that exists.
     fn arm64_spec(env: &crate::testenv::Env) -> Spec {
         let ipsw = env.root.join("UniversalMac_27.2.1_26B131_Restore.ipsw");
-        std::fs::File::create(&ipsw)
-            .unwrap()
-            .set_len(1 << 20)
-            .unwrap();
+        let file = std::fs::File::create(&ipsw).unwrap();
+        reims_restore::sys::set_len(&file, 1 << 20).unwrap();
         Spec {
             dir: Some(env.root.join("vms/t")),
             ipsw: Some(ipsw.display().to_string()),
@@ -5580,6 +6078,24 @@ esac
             assert_eq!(steps, Vec::<String>::new());
             assert!(!env.root.join("vms/t").exists());
         }
+    }
+
+    /// A create refuses a new disk larger than QEMU opens, and not the largest it does.
+    #[test]
+    fn a_create_refuses_a_disk_larger_than_qemu_opens() {
+        let env = crate::testenv::Env::new("create-size");
+        let asked = |size_mib| {
+            let spec = Spec {
+                disk: Some(DiskSource::New { size_mib }),
+                ..arm64_spec(&env)
+            };
+            let fits = check_disk_fits(&spec, &env.root.join("vms/t"), None);
+            fits.map_err(|e| e.to_string()).is_err_and(|e| {
+                e.ends_with(" disk is too large: the largest QEMU opens is 2097152 GB")
+            })
+        };
+        assert!(!asked(2 << 30));
+        assert!(asked((2 << 30) + 1) && asked(900_000 << 20));
     }
 
     /// A create with less memory than the macOS installer starts with is refused before the
@@ -5735,6 +6251,267 @@ esac
             arch: crate::host::Arch::Aarch64,
         };
         crate::runtime::preflight(&saved, mac).unwrap();
+    }
+
+    /// The spec of a VM made of UTM's `dir`.
+    fn utm_spec(env: &crate::testenv::Env, dir: &Path) -> Spec {
+        Spec {
+            dir: Some(env.root.join("vms/t")),
+            disk: Some(DiskSource::Existing {
+                path: dir.to_path_buf(),
+                mode: ImportMode::Copy,
+            }),
+            ..Spec::new("t")
+        }
+    }
+
+    /// The copy of a VM of UTM's has its disk's holes also where the host's file system makes no
+    /// clones, as NTFS and ext4 make none.
+    #[test]
+    fn a_vm_of_utms_copied_in_full_keeps_its_holes() {
+        let env = crate::testenv::Env::new("create-arm64-utm-holes");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        crate::import::testkit::utm(&dir, &reims_restore::import::testkit::Made::default());
+        let progress = &mut |_: &str| {};
+        let make = || {
+            create_with(
+                utm_spec(&env, &dir),
+                arm64(),
+                progress,
+                &Fake::Large,
+                &cancel,
+            )
+        };
+        let vm = copy::all_in_full(make).unwrap();
+        crate::import::testkit::has_holes(&vm.dir.join(VMAPPLE_DISK));
+    }
+
+    /// UTM's VM, given as the disk, makes an arm64 VM of its own on any host that runs one: with
+    /// UTM's ECID, the network address macOS knows, and copies of its disk and auxiliary storage that can be
+    /// written though the originals can't. Those are as they were, times and all, and no step says
+    /// the ECID.
+    #[test]
+    fn a_vm_of_utms_is_copied_and_left_as_it_was() {
+        use reims_restore::import::testkit::{ECID, Made};
+        let env = crate::testenv::Env::new("create-arm64-utm");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        crate::import::testkit::utm(&dir, &Made::default());
+        let data = dir.join("Data");
+        let files = [
+            data.join(crate::import::testkit::DISK),
+            data.join("AuxiliaryStorage"),
+            dir.join("config.plist"),
+        ];
+        let set_readonly = |f: &Path, readonly| {
+            let mut mode = std::fs::metadata(f).unwrap().permissions();
+            mode.set_readonly(readonly);
+            std::fs::set_permissions(f, mode).unwrap();
+        };
+        let state = || {
+            files.each_ref().map(|f| {
+                let m = std::fs::metadata(f).unwrap();
+                (m.len(), m.modified().unwrap(), m.permissions().readonly())
+            })
+        };
+        let listed = || {
+            let names = [&dir, &data].map(|d| {
+                let mut names: Vec<_> = (std::fs::read_dir(d).unwrap())
+                    .map(|f| f.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            });
+            names.concat()
+        };
+        for f in &files {
+            set_readonly(f, true);
+        }
+        let (before, names) = (state(), listed());
+        let small = files[1..].iter().map(|f| std::fs::read(f).unwrap());
+        let small: Vec<Vec<u8>> = small.collect();
+        let linux = |arch| Host {
+            os: crate::host::Os::Linux,
+            arch,
+        };
+        for host in [arm64(), linux(crate::host::Arch::X86_64)] {
+            let mut steps = Vec::new();
+            let progress = &mut |s: &str| steps.push(s.to_string());
+            let spec = utm_spec(&env, &dir);
+            create_with(spec, host, progress, &Fake::Large, &cancel).unwrap();
+            let vm = Registry::load().unwrap().open("t").unwrap();
+            assert_eq!(vm.config.profile, Profile::VmappleArm64);
+            let apple = vm.config.vmapple.as_ref().unwrap();
+            assert_eq!(apple.ecid, ECID);
+            assert!(apple.serial.as_deref().unwrap().starts_with("REIMS"));
+            assert_eq!(vm.config.network.mac, "5a:94:ef:0a:0b:0c");
+            assert_eq!(vm.config.graphics, Some(Graphics::ReimsVgpu));
+            let has = |s: &str| steps.iter().any(|step| step == s);
+            assert!(has("the VM has macOS 26.6.2 (25G83)"), "{steps:?}");
+            assert!(has(UPDATE_THERE) && !has(NEW_ADDRESS), "{steps:?}");
+            let said = steps.join("\n").to_lowercase();
+            for ecid in [format!("{ECID:x}"), ECID.to_string()] {
+                assert!(!said.contains(&ecid), "{steps:?}");
+            }
+            crate::import::testkit::has_holes(&vm.dir.join(VMAPPLE_DISK));
+            // Its parts are its own, which it writes, and macOS starts from them.
+            let ours = crate::import::Parts::of(&vm.dir).unwrap_err();
+            assert!(format!("{ours:#}").contains("already"), "{ours:#}");
+            for f in [VMAPPLE_DISK, VMAPPLE_AUX] {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).open(vm.dir.join(f)).unwrap();
+            }
+            assert_eq!(std::fs::read(vm.dir.join(VMAPPLE_AUX)).unwrap(), small[0]);
+            let identifier = vm.dir.join(reims_restore::pipeline::MACHINE_IDENTIFIER);
+            let identifier = std::fs::read(identifier).unwrap();
+            assert_eq!(reims_restore::import::ecid(&identifier).unwrap(), ECID);
+            let disk = std::fs::File::open(vm.dir.join(VMAPPLE_DISK)).unwrap();
+            assert!(!reims_restore::own_patches::needed(std::sync::Arc::new(disk)).unwrap());
+            assert_eq!((state(), listed()), (before, names.clone()));
+            for (f, was) in files[1..].iter().zip(&small) {
+                assert!(std::fs::read(f).unwrap() == *was, "{}", f.display());
+            }
+            crate::cli::delete_vm("t", false).unwrap();
+        }
+        for f in &files {
+            set_readonly(f, false);
+        }
+    }
+
+    /// A copied VM whose disk tells no network address gets one of reims-ctl's, and the create says
+    /// so; one whose address was given gets that, and nothing is said of it.
+    #[test]
+    fn a_vm_of_utms_without_a_known_address_gets_a_new_one() {
+        use reims_restore::import::testkit::Made;
+        let env = crate::testenv::Env::new("create-arm64-utm-mac");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        let made = Made {
+            mac: None,
+            ..Made::default()
+        };
+        crate::import::testkit::utm(&dir, &made);
+        for given in [None, Some("52:54:00:01:02:03")] {
+            let mut spec = utm_spec(&env, &dir);
+            spec.mac = given.map(String::from);
+            let mut steps = Vec::new();
+            let progress = &mut |s: &str| steps.push(s.to_string());
+            let vm = create_with(spec, arm64(), progress, &Fake::Large, &cancel).unwrap();
+            let mac = vm.config.network.mac;
+            assert_eq!(given.is_none(), steps.iter().any(|s| s == NEW_ADDRESS));
+            assert!(mac.starts_with("52:54:00:"), "{mac}");
+            assert!(given.is_none_or(|g| g == mac), "{mac}");
+            crate::cli::delete_vm("t", false).unwrap();
+        }
+    }
+
+    /// A VM of UTM's whose disk is an ASIF image gets a raw disk that reads the same, and takes no
+    /// more room than its data.
+    #[test]
+    fn a_vm_of_utms_in_asif_gets_a_raw_disk() {
+        use reims_restore::import::testkit::Made;
+        use reims_restore::source::ReadAt as _;
+        let env = crate::testenv::Env::new("create-arm64-utm-asif");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        crate::import::testkit::utm(&dir, &Made::default());
+        crate::import::testkit::make_sparse(&dir);
+        let mut steps = Vec::new();
+        let progress = &mut |s: &str| steps.push(s.to_string());
+        let spec = utm_spec(&env, &dir);
+        let vm = create_with(spec, arm64(), progress, &Fake::Large, &cancel).unwrap();
+        let done = format!("copying {}: 100% of ", crate::import::testkit::DISK);
+        assert!(steps.iter().any(|s| s.starts_with(&done)), "{steps:?}");
+        let image = dir.join("Data").join(crate::import::testkit::DISK);
+        let theirs = std::fs::File::open(image).unwrap();
+        let theirs = reims_restore::asif::Asif::open(theirs).unwrap();
+        let ours = std::fs::File::open(vm.dir.join(VMAPPLE_DISK)).unwrap();
+        assert_eq!(theirs.len(), ours.metadata().unwrap().len());
+        let ranges = theirs.ranges().unwrap();
+        crate::import::testkit::has_holes(&vm.dir.join(VMAPPLE_DISK));
+        for (from, to) in ranges {
+            let (mut a, mut b) = (vec![0; (to - from) as usize], vec![1; (to - from) as usize]);
+            theirs.read_exact_at(from, &mut a).unwrap();
+            ours.read_exact_at(from, &mut b).unwrap();
+            assert!(a == b, "the bytes from {from} to {to}");
+        }
+    }
+
+    /// What can't be made of another app's VM is refused before a file of the new one is written.
+    #[test]
+    fn a_vm_of_utms_that_cant_be_taken_leaves_nothing() {
+        use reims_restore::import::testkit::{Made, encrypt};
+        let env = crate::testenv::Env::new("create-arm64-utm-refused");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        crate::import::testkit::utm(&dir, &Made::default());
+        let disk = dir.join("Data").join(crate::import::testkit::DISK);
+        let refused = |set: &dyn Fn(&mut Spec), says: &str| {
+            let mut spec = utm_spec(&env, &dir);
+            set(&mut spec);
+            let mut steps = Vec::new();
+            let progress = &mut |s: &str| steps.push(s.to_string());
+            let e = create_with(spec, arm64(), progress, &Fake::Large, &cancel).unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{e:#}");
+            assert_eq!(steps, Vec::<String>::new());
+            assert!(!env.root.join("vms/t").exists());
+        };
+        let given = |path: &Path, mode| {
+            let path = path.to_path_buf();
+            Some(DiskSource::Existing { path, mode })
+        };
+        refused(
+            &|s| s.disk = given(&dir, ImportMode::InPlace),
+            "leave out --disk-mode",
+        );
+        refused(
+            &|s| {
+                s.profile = Some(Profile::VmappleArm64);
+                s.disk = given(&disk, ImportMode::Copy);
+            },
+            "give the folder of the whole VM, such as Mac.utm",
+        );
+        refused(
+            &|s| {
+                s.profile = Some(Profile::VmappleArm64);
+                s.disk = given(&dir.join("none"), ImportMode::Copy);
+            },
+            "does not exist",
+        );
+        refused(
+            &|s| s.installer = Some(disk.clone()),
+            "the VM has its macOS",
+        );
+        refused(
+            &|s| s.graphics = Some(Graphics::VmwareSvga),
+            "no choice of graphics",
+        );
+        encrypt(&disk);
+        refused(&|_| {}, "FileVault");
+    }
+
+    /// Another app's VM that starts between the look at it and its disk's copy is found out in the
+    /// copy, which goes.
+    #[test]
+    fn a_vm_of_utms_that_starts_while_it_is_copied_is_refused() {
+        use reims_restore::import::testkit::{Made, run};
+        let env = crate::testenv::Env::new("create-arm64-utm-starts");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let dir = env.root.join("Mac.utm");
+        crate::import::testkit::utm(&dir, &Made::default());
+        let disk = dir.join("Data").join(crate::import::testkit::DISK);
+        let progress = &mut |s: &str| {
+            if s.starts_with("copying ") && s.ends_with(crate::import::testkit::DISK) {
+                run(&disk);
+            }
+        };
+        let spec = utm_spec(&env, &dir);
+        let e = create_with(spec, arm64(), progress, &Fake::Large, &cancel).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("is running, or was not shut down"), "{e}");
+        assert!(!env.root.join("vms/t").exists());
+        assert!(Registry::load().unwrap().open("t").is_err());
     }
 
     /// An arm64 Linux host whose CPU has no pointer authentication is refused before anything is
@@ -5983,7 +6760,7 @@ esac
             }),
             ..arm64_spec(&env)
         });
-        assert!(e.contains("not an existing one"), "{e}");
+        assert!(e.contains("give --ipsw or --disk, not both"), "{e}");
         // An IPSW makes no x86-64 VM, and an Intel Mac runs no arm64 one.
         let x86 = Host {
             os: crate::host::Os::Linux,
@@ -6107,5 +6884,349 @@ esac
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
         assert!(!ran_on, "qemu-img {pid} ran on after reims-ctl was killed");
+    }
+
+    /// A create that a turn's step stops: what it makes a VM of, and what the VM then holds.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Making {
+        /// A new disk, its installer used where it is, and an OpenCore image that reims-util makes.
+        New,
+        /// A copy of a disk, and of an OpenCore image with its firmware.
+        Copied,
+        /// A disk converted to qcow2, and an installer to a raw image.
+        #[cfg(unix)]
+        Converted,
+        /// A restored arm64 macOS.
+        Restored,
+    }
+
+    /// What `making` makes the VM `t` of, in `env`, and the host it is made on.
+    pub(crate) fn spec_of(making: Making, env: &crate::testenv::Env) -> (Spec, Host) {
+        use crate::opencore::tests::{image, plist, qcow2};
+        if making == Making::Restored {
+            return (arm64_spec(env), arm64());
+        }
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
+        // One that doesn't run: a disk is then what its first bytes say.
+        for img in ["qemu-img", "qemu-img.exe"] {
+            std::fs::write(bin.join(img), b"").unwrap();
+        }
+        let disk = env.root.join("theirs.img");
+        std::fs::write(&disk, b"their disk").unwrap();
+        let mut spec = existing("t", &env.root.join("vms/t"), &disk, ImportMode::Copy);
+        spec.opencore = Some(given_opencore(env));
+        match making {
+            Making::New => {
+                let made = env.root.join("made.qcow2");
+                std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
+                let script = format!(
+                    "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n\
+                     cp {made} \"$2\"\nd=$(dirname \"$2\")\n\
+                     printf code > \"$d/OVMF_CODE.fd\"\nprintf vars > \"$d/OVMF_VARS.fd\"\n\
+                     echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+                    made = crate::testenv::sh(&made),
+                );
+                let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+                env.set("REIMS_CTL_UTIL", &util);
+                let installer = env.root.join("installer.img");
+                std::fs::write(&installer, b"a raw installer").unwrap();
+                spec.disk = Some(DiskSource::New { size_mib: 1 << 10 });
+                spec.opencore = None;
+                spec.installer = Some(installer);
+            }
+            Making::Copied => {}
+            #[cfg(unix)]
+            Making::Converted => {
+                std::fs::remove_file(bin.join("qemu-img")).unwrap();
+                let q = fake_qemu_img(env);
+                std::fs::write(&q.info, info("vdi")).unwrap();
+                let dmg = env.root.join("Install.dmg");
+                let mut udif = vec![0u8; 4096];
+                udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+                std::fs::write(&dmg, &udif).unwrap();
+                spec.installer = Some(dmg);
+            }
+            Making::Restored => unreachable!(),
+        }
+        (spec, linux_x86_64())
+    }
+
+    /// A create says that it makes the disk once it does, and not where no QEMU is installed
+    #[test]
+    fn a_create_with_no_qemu_does_not_say_that_it_makes_the_disk() {
+        for there in [true, false] {
+            let env = crate::testenv::Env::new("create-no-qemu");
+            let (spec, host) = spec_of(Making::New, &env);
+            if !there {
+                for img in ["qemu-img", "qemu-img.exe"] {
+                    std::fs::remove_file(env.root.join("bin").join(img)).unwrap();
+                }
+            }
+            let mut said = Vec::new();
+            let say = &mut |s: &str| said.push(s.to_string());
+            let made = create_with(spec, host, say, &Fake::Succeeds, &false.into());
+            assert_eq!(made.is_ok(), there);
+            assert_eq!(
+                said.iter().any(|s| s == "creating the disk"),
+                there,
+                "{said:?}"
+            );
+        }
+    }
+
+    /// What is wrong with the VM `t`, which a create ended with in `dir`: None where it is on the
+    /// list, and holds all that `making` makes and nothing else.
+    fn wrong_with_t(making: Making, dir: &Path) -> Option<String> {
+        let vm = match Registry::load().unwrap().open("t") {
+            Ok(vm) => vm,
+            Err(e) => return Some(format!("{e:#}")),
+        };
+        let mut there: Vec<String> = (std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with(".reims-ctl-held-by") && n != crate::hold::LOCK)
+            .collect();
+        there.sort();
+        let files: &[&str] = match making {
+            Making::New => &[
+                "OVMF_CODE.fd",
+                "OVMF_VARS.fd",
+                "disk.qcow2",
+                "opencore.qcow2",
+            ],
+            Making::Copied => &["OVMF_CODE.fd", "OVMF_VARS.fd", "disk.img", "opencore.qcow2"],
+            #[cfg(unix)]
+            Making::Converted => &[
+                "OVMF_CODE.fd",
+                "OVMF_VARS.fd",
+                "disk.qcow2",
+                "installer.img",
+                "opencore.qcow2",
+            ],
+            Making::Restored => &["aux.img", "config.cpio", "disk.img"],
+        };
+        let mut should: Vec<&str> = files.iter().copied().chain([CONFIG_FILE]).collect();
+        should.sort_unstable();
+        if there != should {
+            return Some(format!("it holds {there:?}"));
+        }
+        let empty = |f: &&&str| std::fs::metadata(dir.join(f)).unwrap().len() == 0;
+        if let Some(f) = files.iter().find(empty) {
+            return Some(format!("its {f} is empty"));
+        }
+        if making == Making::Copied && std::fs::read(vm.disk()).unwrap() != b"their disk" {
+            return Some("its disk is another".into());
+        }
+        let q = vm.config.q35.as_ref()?;
+        let read = opencore::Config::read(&vm.path(&q.opencore), q.opencore_format);
+        read.err().map(|e| format!("its OpenCore image: {e:#}"))
+    }
+
+    /// A create of which a step is refused either makes the VM whole, or says why not and leaves
+    /// nothing of it: neither on the list nor on the disk, where up to 26 GB would be that nothing
+    /// names. One that is cut off, as by a kill, may leave files, which the next create of the VM
+    /// takes away. Either way that next create makes the VM, and what it is made of stays.
+    fn a_create_refused_or_cut_off_at_any_step_makes_a_vm_or_leaves_none(turns: Turns) {
+        let mut bad = Vec::new();
+        for making in [
+            Making::New,
+            Making::Copied,
+            #[cfg(unix)]
+            Making::Converted,
+            Making::Restored,
+        ] {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let create = |env: &crate::testenv::Env| {
+                let (spec, host) = spec_of(making, env);
+                create_with(spec, host, &mut |_| {}, &Fake::Succeeds, &cancel)
+            };
+            let env = std::cell::RefCell::new(None);
+            let run = |turn: &steps::Turn| {
+                drop(env.take());
+                let made = crate::testenv::Env::new("create-steps");
+                let (spec, host) = spec_of(making, &made);
+                let mut said = Vec::new();
+                let answer = turn.run(|| {
+                    let say = &mut |s: &str| said.push(s.to_string());
+                    create_with(spec, host, say, &Fake::Succeeds, &cancel)
+                });
+                env.replace(Some(made));
+                (answer.map(|_| ()).map_err(|e| format!("{e:#}")), said)
+            };
+            let look = |(answer, said): (Result<(), String>, Vec<String>), step: &str| {
+                let at = format!("{making:?}, {step}: {answer:?}");
+                let env = env.borrow();
+                let env = env.as_ref().unwrap();
+                let dir = env.root.join("vms/t");
+                let listed = Registry::load().unwrap().find("t").is_some();
+                let wrong = wrong_with_t(making, &dir);
+                match &answer {
+                    Ok(()) => {
+                        if let Some(wrong) = &wrong
+                            && !said
+                                .iter()
+                                .any(|s| s.contains("was left in the VM's directory"))
+                        {
+                            bad.push(format!("{at}: {wrong}"));
+                        }
+                        return;
+                    }
+                    Err(_) if turns.cut => {}
+                    // A made VM stays, and what to do is said.
+                    Err(e) if !listed && e.contains("the same create again") => {}
+                    Err(_) if listed || dir.exists() => {
+                        let left = std::fs::read_dir(&dir).map(|d| d.count());
+                        bad.push(format!("{at}: listed: {listed}, left: {left:?}"));
+                    }
+                    Err(_) => {}
+                }
+                if wrong.is_some() {
+                    let again = create(env).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    if let Some(wrong) = wrong_with_t(making, &dir) {
+                        bad.push(format!("{at}: the next create: {again:?}: {wrong}"));
+                    }
+                }
+                if std::fs::read(env.root.join("theirs.img")).is_ok_and(|b| b != b"their disk") {
+                    bad.push(format!("{at}: their disk is another"));
+                }
+            };
+            let steps = turns.take(run, look);
+            assert!(steps.len() * turns.of > 8, "{making:?}: {steps:#?}");
+        }
+        assert!(bad.is_empty(), "{} findings: {bad:#?}", bad.len());
+    }
+    crate::testenv::share_turns!(
+        a_create_refused_or_cut_off_at_any_step_makes_a_vm_or_leaves_none,
+        "write .reims-ctl-creating"
+    );
+
+    /// A VM `t` that a create made of `making`, stopped before it was on the list.
+    fn made_and_not_listed(making: Making, env: &crate::testenv::Env) -> (PathBuf, Spec, Host) {
+        let (spec, host) = spec_of(making, env);
+        create_with(
+            spec.clone(),
+            host,
+            &mut |_| {},
+            &Fake::Succeeds,
+            &false.into(),
+        )
+        .unwrap();
+        let macos = (making == Making::Restored).then_some("27.2.1 (26B131)");
+        let dir = unlist(&spec, macos);
+        (dir, spec, host)
+    }
+
+    /// Leaves the one VM there is, made of `spec` with the release `macos`, as its create does that
+    /// is stopped before it puts it on the list, and returns its directory.
+    pub(crate) fn unlist(spec: &Spec, macos: Option<&str>) -> PathBuf {
+        let dir = Registry::load().unwrap().open(&spec.name).unwrap().dir;
+        let taken = Claim {
+            made: true,
+            marker: std::fs::File::create(dir.join(CREATING)).unwrap(),
+        };
+        let profile = spec.profile.unwrap_or(Profile::VmappleArm64);
+        taken.say(&asked_for(spec, profile), macos).unwrap();
+        Registry::default().save().unwrap();
+        dir
+    }
+
+    /// The create of a VM that an earlier one made, stopped before it put it on the list, puts it
+    /// there and makes nothing anew. One that asks for something else puts it there too, but fails,
+    /// naming what is there: a script that goes on would take it for the VM it asked for. Its files
+    /// stay as they are either way.
+    #[test]
+    fn a_vm_a_stopped_create_made_is_put_on_the_list_by_the_next() {
+        for making in [Making::Copied, Making::Restored] {
+            for other in [false, true] {
+                let env = crate::testenv::Env::new("create-finished");
+                let (dir, mut spec, host) = made_and_not_listed(making, &env);
+                let disk = Vm::load(&dir).unwrap().disk();
+                std::fs::write(&disk, b"what macOS wrote since").unwrap();
+                if other {
+                    spec.memory_mib = Some(12 << 10);
+                }
+                let mut said = Vec::new();
+                let say = &mut |s: &str| said.push(s.to_string());
+                let made = create_with(spec, host, say, &Fake::Fails, &false.into());
+                match made {
+                    Ok(vm) => assert!(!other && vm.name() == "t"),
+                    Err(e) => {
+                        let e = format!("{e:#}");
+                        let kind = match making {
+                            Making::Restored => "an arm64 VM of macOS 27.2.1 (26B131)",
+                            _ => "an x86-64 VM",
+                        };
+                        assert!(other, "{e}");
+                        for part in [kind, "on the list now", "reims-ctl delete t deletes"] {
+                            assert!(e.contains(part), "{part}: {e}");
+                        }
+                    }
+                }
+                assert_eq!(said.iter().any(|s| s == FINISHED), !other, "{said:?}");
+                assert_eq!(wrong_with_its_files(&dir), None);
+                assert_eq!(std::fs::read(&disk).unwrap(), b"what macOS wrote since");
+            }
+        }
+    }
+
+    /// Whether `t` is on the list and its marker is gone.
+    fn wrong_with_its_files(dir: &Path) -> Option<String> {
+        let listed = Registry::load().unwrap().open("t").map(|_| ());
+        let marked = dir.join(CREATING).exists();
+        (listed.is_err() || marked).then(|| format!("{listed:?}, marked: {marked}"))
+    }
+
+    /// An arm64 VM that a stopped create made is put on the list without a configuration of its own
+    /// for the firmware: a copy of another app's VM never has one, and the start of a restored one
+    /// makes it again
+    #[test]
+    fn an_arm64_vm_a_stopped_create_made_is_listed_without_its_configuration() {
+        for copied in [true, false] {
+            let env = crate::testenv::Env::new("create-finished-arm64");
+            let (dir, spec, host) = if copied {
+                let theirs = env.root.join("Mac.utm");
+                crate::import::testkit::utm(
+                    &theirs,
+                    &reims_restore::import::testkit::Made::default(),
+                );
+                let spec = utm_spec(&env, &theirs);
+                create_with(
+                    spec.clone(),
+                    arm64(),
+                    &mut |_| {},
+                    &Fake::Fails,
+                    &false.into(),
+                )
+                .unwrap();
+                (unlist(&spec, None), spec, arm64())
+            } else {
+                let made = made_and_not_listed(Making::Restored, &env);
+                std::fs::remove_file(made.0.join("config.cpio")).unwrap();
+                made
+            };
+            assert!(!dir.join("config.cpio").exists());
+            create_with(spec, host, &mut |_| {}, &Fake::Fails, &false.into()).unwrap();
+            assert_eq!(wrong_with_its_files(&dir), None);
+        }
+    }
+
+    /// A VM that a stopped create made and one of whose files is gone since is not put on the list:
+    /// the refusal names the file.
+    #[test]
+    fn a_vm_a_stopped_create_made_with_a_file_missing_is_not_listed() {
+        for (making, file) in [
+            (Making::Copied, "disk.img"),
+            (Making::Copied, "OVMF_CODE.fd"),
+            (Making::Restored, "aux.img"),
+        ] {
+            let env = crate::testenv::Env::new("create-unfinished");
+            let (dir, spec, host) = made_and_not_listed(making, &env);
+            std::fs::remove_file(dir.join(file)).unwrap();
+            let made = create_with(spec, host, &mut |_| {}, &Fake::Succeeds, &false.into());
+            let e = format!("{:#}", made.unwrap_err());
+            assert!(e.contains(file) && e.contains("delete that folder"), "{e}");
+            assert!(Registry::load().unwrap().find("t").is_none());
+        }
     }
 }

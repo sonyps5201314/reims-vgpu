@@ -130,6 +130,22 @@
 //! host (car 12, `submit_probe`), 0.26 ms of it from the take (11-03). Any other buffer gets it at
 //! its commit, behind an order on the GPU ([`Line`]), or at its scheduling.
 //!
+//! **At the platform's scheduling, not its submission.** The runtime can also run a handler as a
+//! buffer is submitted, on its submit thread (`add_submitted_handler`), about 13,600 instructions
+//! and one context switch cheaper a buffer (counted by metal2vulkan on a Radeon 780M). At 1,000
+//! buffers a second that is well under 1% of a core, and the records stay where they are, as the
+//! two points differ. The runtime runs a scheduled handler even while it holds the buffer back
+//! because its queue has no room; it submits that buffer only once an earlier one completes.
+//! - A buffer that waits for an event or a compile, and one behind it, would let its queue go, and
+//!   post the `CB_SUBMITTED` its process waits for, up to a completion late. The stand-in of one
+//!   that waits holds its queue too.
+//! - One with a scheduled handler or waiter (`SCHEDULED_WANTED`, a present's handler among them)
+//!   would run it as late.
+//! - Any other could post there, but an app that reads its status would find it `Committed` for
+//!   longer, and a queue's records, posted from two threads, would need an order between them.
+//!
+//! The runtime also drops a submitted handler unrun where the buffer ends before its submission.
+//!
 //! **Two kinds of failure.** A message or op that will not parse structurally — a
 //! short message, a bad `len`, an op body too short for a header — is a protocol
 //! error, reported as a [`DecodeError`] and the work abandoned. A structurally
@@ -226,7 +242,7 @@ use super::super::completion::{
 use super::super::standstill::{Committed, Standstill};
 use super::super::{present, rt_now};
 use super::commit_order::Until;
-use super::completions::{CompletionTurn, Completions, Post};
+use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
 use super::helpers::{Hand, Slots};
@@ -271,11 +287,18 @@ fn posted_behind(
     synced: Option<SyncLanding>,
     completed: bool,
     before: SyncsBefore,
-    end: Box<dyn FnOnce() + Send>,
+    end: impl FnOnce() + Send + 'static,
 ) {
+    let after_sync = move || {
+        if before.is_empty() {
+            end();
+        } else {
+            before.then(Box::new(end));
+        }
+    };
     match synced {
-        Some(synced) => synced.then(completed, Box::new(move || before.then(end))),
-        None => before.then(end),
+        Some(synced) => synced.then(completed, Box::new(after_sync)),
+        None => after_sync(),
     }
 }
 
@@ -664,17 +687,18 @@ impl Line {
 
     /// Posts, in commit order, the records of every buffer up to and including `last` (one
     /// [`Self::committed`] noted), each `CB_SUBMITTED` ahead of its `CB_SCHEDULED`, and lets them
-    /// leave. Posted at most once each, whoever posts them.
+    /// leave. Posted at most once each, whoever posts them. Nothing where `last` left already: its
+    /// record and those before it are posted, and those behind it may wait for an event.
     fn post_through(&self, last: &Arc<Scheduled>) {
         let mut line = self.line.lock();
-        while let Some((submitted, scheduled)) = line.pop_front() {
+        let Some(at) = (line.iter()).position(|(_, scheduled)| Arc::ptr_eq(scheduled, last)) else {
+            return;
+        };
+        for (submitted, scheduled) in line.drain(..=at) {
             if let Some(submitted) = &submitted {
                 submitted.post();
             }
             scheduled.post();
-            if Arc::ptr_eq(&scheduled, last) {
-                break;
-            }
         }
     }
 }
@@ -796,6 +820,8 @@ pub(super) struct InFlight {
     stands: Arc<Standstill>,
     /// Its number there from its commit, where it is a whole buffer's.
     stood: Option<u64>,
+    /// The context whose buffer it is a part of, where it is one committed before the last.
+    part_of: Option<u32>,
     committed: bool,
     /// Its queue's buffers committed and not completed as it was committed, for the trip
     /// ([`trip::idle`]).
@@ -816,6 +842,7 @@ impl InFlight {
             out: Arc::clone(out),
             stands: Arc::clone(stands),
             stood: None,
+            part_of: None,
             committed: false,
             depth: 0,
         }
@@ -835,6 +862,13 @@ impl InFlight {
         self
     }
 
+    /// [`Self::commits`], of a part before the last of a buffer of `context`'s: its completion is
+    /// one of the context's.
+    fn commits_part(mut self, context: u32) -> InFlight {
+        self.part_of = Some(context);
+        self.commits()
+    }
+
     /// [`Self::commits`], of the guest's buffer `buffer` itself or its last part: from now on it is
     /// one of those the GPU stands still on ([`Standstill`]).
     fn commits_whole(mut self, buffer: Committed) -> InFlight {
@@ -847,7 +881,7 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         if self.committed {
             self.out.fetch_sub(1, Ordering::AcqRel);
-            self.stands.completed(self.stood);
+            self.stands.completed(self.stood, self.part_of);
         }
         self.count.fetch_sub(1, Ordering::AcqRel);
     }
@@ -911,6 +945,9 @@ struct Walked<P: Platform> {
     outcome: RaiseResult<Result<(), DecodeError>>,
     /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
     shapes: Vec<(u64, ShapeRef)>,
+    /// The shapes, by block and id, whose whole extent was already copied into their cache's
+    /// buffer after their last write in this chunk ([`GraphicsDecoder::reconcile_shapes`]).
+    shapes_in_buffer: Vec<(u64, u64)>,
     /// The shapes, by block and id, whose views the walk named ([`GraphicsDecoder::note_named`]).
     named: Vec<(u64, u64)>,
     /// The blocks whose caches' buffers the walk named an object over
@@ -1092,12 +1129,27 @@ pub(crate) struct Begun<P: Platform> {
 /// and its post at its decode ([`video::Landed`]), which posts its record.
 type TurnCell = Arc<Mutex<Option<CompletionTurn>>>;
 
+/// The platform end owns the turn, except where a decode may post the record first.
+enum EndTurn {
+    Owned(CompletionTurn),
+    Shared(TurnCell),
+}
+
+impl EndTurn {
+    fn take(self) -> Option<CompletionTurn> {
+        match self {
+            Self::Owned(turn) => Some(turn),
+            Self::Shared(cell) => cell.lock().take(),
+        }
+    }
+}
+
 /// What a command buffer's completion handler ends besides its record: its turn of its completion
-/// post ([`TurnCell`]), and, where it may post its completion at its decode, its decode's place
+/// post ([`EndTurn`]), and, where it may post its completion at its decode, its decode's place
 /// among those completed ahead of their ends ([`super::surface_order::CompletedAhead`]) and what
 /// its end tells once that post is on its ring ([`BothDone`], [`super::AheadSinks::finished`]).
 struct Ending<P: Platform> {
-    turn: TurnCell,
+    turn: EndTurn,
     entry: Option<AheadEntry<P>>,
     after: Option<(Arc<BothDone>, FinishedSink)>,
 }
@@ -1107,7 +1159,7 @@ impl<P: Platform> Ending<P> {
     /// ahead.
     fn of(turn: CompletionTurn) -> Self {
         Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
+            turn: EndTurn::Owned(turn),
             entry: None,
             after: None,
         }
@@ -1542,6 +1594,9 @@ pub(super) fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
 /// `SURFACE_USE` ops name.
 struct Glance<'o> {
     ops: &'o [u8],
+    /// The first `SURFACE_USE` op through the last, with whatever stands between them: what
+    /// [`Self::uses`] reads, which the surfaces' checks do with their locks held.
+    surface_ops: &'o [u8],
     asks: bool,
     /// [`Take::wanted`].
     wanted: bool,
@@ -1557,6 +1612,7 @@ impl<'o> Glance<'o> {
     fn of(ops: &'o [u8]) -> Self {
         let mut glance = Glance {
             ops,
+            surface_ops: &[],
             asks: false,
             wanted: false,
             waits: false,
@@ -1564,8 +1620,13 @@ impl<'o> Glance<'o> {
             order: None,
             commit: None,
         };
-        for (tag, body) in op_bodies(ops) {
+        let (mut at, mut first, mut end) = (0, ops.len(), 0);
+        while let Some((tag, body, len)) = next_op(&ops[at..]) {
             match tag {
+                RGFX_OP_SURFACE_USE => {
+                    first = first.min(at);
+                    end = at + len;
+                }
                 RGFX_OP_WAIT_EVENT => glance.waits = true,
                 RGFX_OP_SUBMITTED => glance.asks = true,
                 RGFX_OP_SCHEDULED_WANTED => glance.wanted = true,
@@ -1574,13 +1635,17 @@ impl<'o> Glance<'o> {
                 RGFX_OP_COMMIT_ORDER if glance.commit.is_none() => glance.commit = Some(body),
                 _ => {}
             }
+            at += len;
+        }
+        if end != 0 {
+            glance.surface_ops = &ops[first..end];
         }
         glance
     }
 
     /// The stream's `SURFACE_USE` ops, in stream order.
     fn uses(&self) -> impl Iterator<Item = RgfxOpSurfaceUse> + 'o {
-        (op_bodies(self.ops))
+        (op_bodies(self.surface_ops))
             .filter(|&(tag, _)| tag == RGFX_OP_SURFACE_USE)
             .filter_map(|(_, body)| RgfxOpSurfaceUse::read_from_prefix(body).ok())
             .map(|(op, _)| op)
@@ -2942,20 +3007,21 @@ impl<P: Platform> GraphicsDecoder<P> {
         let after = (self.sinks.ahead.as_ref())
             .filter(|_| landed.is_some())
             .map(|sinks| (Arc::new(BothDone::default()), Arc::clone(&sinks.finished)));
-        let ending = Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
-            entry,
-            after,
+        let (turn, at_decode) = match &after {
+            Some((both, _)) => {
+                let shared = Arc::new(Mutex::new(Some(turn)));
+                let post = self.post_at_decode(
+                    cb_obj_id,
+                    seqno,
+                    (&shared, both),
+                    &line,
+                    scheduled.clone(),
+                );
+                (EndTurn::Shared(shared), Some(post))
+            }
+            None => (EndTurn::Owned(turn), None),
         };
-        let at_decode = (ending.after.as_ref()).map(|(both, _)| {
-            self.post_at_decode(
-                cb_obj_id,
-                seqno,
-                (&ending.turn, both),
-                &line,
-                scheduled.clone(),
-            )
-        });
+        let ending = Ending { turn, entry, after };
         // Register the submission and completion paths and commit: no scheduled or completed
         // handler, so the platform posts the buffer's records from the runtime's own threads, as
         // they tell of it, waking no handler thread; and none to submit where its records
@@ -3042,6 +3108,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // blocks whose caches' buffers it named objects over told first.
             Some(mut uses) => {
                 uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
                 uses.saw_named(self.shapes_named.borrow_mut().drain(..));
                 uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
                 self.surface_caches
@@ -3107,11 +3174,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                 false => cb_complete(cb_obj_id, seqno, 0, 0, None),
             };
             kept.posted();
-            let post: Post = Box::new(move || match &sink {
+            let post = move || match &sink {
                 Some(sink) => sink(record, Box::new(move || both.came(None))),
                 None => both.came(None),
-            });
-            turn.finish(Some(post));
+            };
+            turn.finish(post);
         })
     }
 
@@ -3606,15 +3673,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             let completed = info.error.is_none();
             // Posted at its decode: the record is the guest's, or is on its way there in its turn,
             // and its buffer's work is done now. What waits for its end is told once both are.
-            let Some(turn) = turn.lock().take() else {
+            let Some(turn) = turn.take() else {
                 // Its synchronizes' staged copies land all the same.
                 if let Some(signals) = signals {
-                    posted_behind(
-                        synced,
-                        completed,
-                        before,
-                        Box::new(move || signals.finish()),
-                    );
+                    posted_behind(synced, completed, before, move || signals.finish());
                 }
                 drop(entry);
                 let both = after.as_ref().map(|(both, _)| Arc::clone(both));
@@ -3671,7 +3733,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             if finished != 0 {
                 trip::time(trip::Stage::Ours, finished - entered);
             }
-            let post: Post = Box::new(move || {
+            let post = move || {
                 if finished != 0 {
                     trip::since(trip::Stage::Order, finished);
                     trip::set_down(from, gpu_end);
@@ -3685,17 +3747,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                 if finished != 0 {
                     trip::set_down(0, 0);
                 }
-            });
+            };
             // Posted once its synchronizes' staged copies, and those it completed behind, are in
             // the pages, on the caches' own threads, so a read of the pages after the completion
             // sees them.
-            let end = Box::new(move || {
+            let end = move || {
                 if let Some(signals) = signals {
                     signals.finish();
                 }
-                turn.finish(Some(post));
+                turn.finish(post);
                 drop(entry);
-            });
+            };
             posted_behind(synced, completed, before, end);
         })
     }
@@ -3815,7 +3877,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             Arc::clone((s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))));
         // The part's own place among its queue's command buffers, until its completion; the
         // buffer's goes on to its last part.
-        let place = InFlight::new(&s.in_flight, &s.out, &s.stands).commits();
+        let place = InFlight::new(&s.in_flight, &s.out, &s.stands).commits_part(s.context);
         let part = (std::mem::take(&mut s.work).part(walk), clock.now_mono());
         cb.add_completion_seen_handler(parts.part_handler(place, Some(part)));
         self.name_firsts();
@@ -4047,6 +4109,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
         self.find_named(ops);
         self.shapes_written.borrow_mut().clear();
+        self.shapes_in_buffer.borrow_mut().clear();
         self.shapes_named.borrow_mut().clear();
         self.over_caches.borrow_mut().clear();
         self.failed.set(Failure::None);
@@ -4303,6 +4366,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             cb,
             outcome,
             shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+            shapes_in_buffer: std::mem::take(&mut *self.shapes_in_buffer.borrow_mut()),
             named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
             over: std::mem::take(&mut *self.over_caches.borrow_mut()),
             failure: self.failed.take(),
@@ -4410,6 +4474,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 cb: walked_into,
                 outcome,
                 shapes,
+                shapes_in_buffer,
                 named,
                 over,
                 failure,
@@ -4430,6 +4495,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             if let Some(names) = self.work_names.borrow().as_ref() {
                 names.note_firsts(compute, render);
             }
+            merge_in_buffer(
+                &mut self.shapes_in_buffer.borrow_mut(),
+                &ids(&self.shapes_written.borrow()),
+                &ids(&shapes),
+                &shapes_in_buffer,
+            );
             self.shapes_written.borrow_mut().extend(shapes);
             let mut seen = self.shapes_named.borrow_mut();
             for shape in named {
@@ -4481,7 +4552,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             };
             let place = (place
                 .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out, &deal.stands)))
-            .commits();
+            .commits_part(s.context);
             let parts = Arc::clone(
                 (s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))),
             );
@@ -4663,7 +4734,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         if written.is_empty() && over.is_empty() {
             return;
         }
-        self.fail(self.surface_caches.reconcile_shapes(cb, &written, &over));
+        let (failure, in_buffer) = self.surface_caches.reconcile_shapes(cb, &written, &over);
+        self.fail(failure);
+        if !in_buffer.is_empty() {
+            let mut noted = self.shapes_in_buffer.borrow_mut();
+            for pair in in_buffer {
+                if !noted.contains(&pair) {
+                    noted.push(pair);
+                }
+            }
+        }
     }
 
     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
@@ -5657,6 +5737,31 @@ fn helper_chunks(chunks: &[Range<usize>]) -> Vec<bool> {
     helper
 }
 
+/// The shapes `shapes`, each by its block and id.
+fn ids(shapes: &[(u64, ShapeRef)]) -> Vec<(u64, u64)> {
+    (shapes.iter().map(|(block, shape)| (*block, shape.id()))).collect()
+}
+
+/// Takes a dealt chunk's shapes into `held`, the shapes, by block and id, whose last write their
+/// cache's buffer holds whole: `written` the chunk wrote, `whole` those whose write it copied into
+/// the buffer, `before` those the chunks taken before it wrote. A shape is held only where every
+/// chunk that wrote it copied it: this thread's chunk also carries what earlier ones of its own
+/// noted, so its word is no answer to a helper's chunk between them that copied nothing.
+fn merge_in_buffer(
+    held: &mut Vec<(u64, u64)>,
+    before: &[(u64, u64)],
+    written: &[(u64, u64)],
+    whole: &[(u64, u64)],
+) {
+    for shape in written {
+        if !whole.contains(shape) {
+            held.retain(|h| h != shape);
+        } else if !before.contains(shape) && !held.contains(shape) {
+            held.push(*shape);
+        }
+    }
+}
+
 /// What the trace's `cenc` counts of a command buffer's op stream `ops`, read only while the
 /// trace is on: its ops, its encoders (their ends), its dispatches ([`compute::dispatches`]), and
 /// its fence updates and fence waits, of every encoder kind.
@@ -5990,6 +6095,29 @@ pub(super) mod tests {
     use super::*;
     use crate::platform::counted;
     use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+
+    /// A dealt command buffer's shapes count as whole in their cache's buffer only where every chunk
+    /// that wrote one copied it there: this thread's third chunk, which carries its first one's
+    /// word, does not answer for a helper's second that wrote the shape and copied nothing.
+    #[test]
+    fn a_dealt_shape_is_whole_in_the_buffer_only_where_every_chunk_copied_it() {
+        const A: (u64, u64) = (1, 7);
+        const B: (u64, u64) = (1, 8);
+        type Chunk<'a> = (&'a [(u64, u64)], &'a [(u64, u64)]);
+        let merged = |chunks: &[Chunk<'_>]| {
+            let (mut held, mut before) = (Vec::new(), Vec::new());
+            for (written, whole) in chunks {
+                merge_in_buffer(&mut held, &before, written, whole);
+                before.extend_from_slice(written);
+            }
+            held
+        };
+        assert_eq!(merged(&[(&[A], &[A]), (&[B], &[B])]), [A, B]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[A])]), [A]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[])]), []);
+        // The first chunk's shapes were taken into this thread's own third.
+        assert_eq!(merged(&[(&[A], &[]), (&[A, B], &[A, B])]), [B]);
+    }
 
     /// One op: its header then its body, `len` the whole op.
     pub(in crate::graphics::decode) fn op(tag: u16, body: &[u8]) -> Vec<u8> {
@@ -6859,14 +6987,16 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_video_session_reads_the_driver_s_libraries_ahead() {
-        let (p, mut dec) = setup();
-        let device = p.device();
-        let library = reims_vgpu_video::library_pages::testkit::DriverLibrary::loaded();
-        dec.set_video(Arc::new(FakeVideo(Arc::default(), p.device())));
-        library.take_back();
-        let create = video_session_create(40);
-        assert_eq!(dec.decode(&device, create.as_bytes()).unwrap(), Ok(()));
-        assert!(library.comes_in());
+        use reims_vgpu_video::library_pages::testkit::DriverLibrary;
+
+        assert!(DriverLibrary::is_read_in(|library| {
+            let (p, mut dec) = setup();
+            let device = p.device();
+            dec.set_video(Arc::new(FakeVideo(Arc::default(), p.device())));
+            library.take_back();
+            let create = video_session_create(40);
+            assert_eq!(dec.decode(&device, create.as_bytes()).unwrap(), Ok(()));
+        }));
     }
 
     /// A video session's `OBJECT_DESTROY` lets it go on the video worker: the session ends there,
@@ -7152,7 +7282,7 @@ pub(super) mod tests {
         drop(plain);
         let (device, mut dec, before) = made(true);
         let session = dec.require_video_session(40).unwrap();
-        session.session().restore(&[7, 9]);
+        assert!(session.session().restore(&[7, 9]));
         let values = dec.export_live_values(&device, &[]).unwrap();
         assert_eq!(values.video_sessions, [(40, vec![7, 9])]);
         assert_eq!(dec.decode(&device, encode().as_bytes()).unwrap(), Ok(()));
@@ -8677,6 +8807,67 @@ pub(super) mod tests {
         assert!(drained.load(Ordering::SeqCst));
         assert_eq!(in_flight(&r), 0);
         assert!(!r.dec.shared.completed_ahead.holds(BLOCK));
+    }
+
+    /// A decode eligible to post early can still lose its turn to the platform end.
+    #[test]
+    fn a_late_decode_notice_cannot_post_a_second_completion() {
+        let (mut r, seen, records, ends) = video_posting();
+        let message = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        assert!(!landed.posted());
+        r.p.world().complete_all(CompleteOn::Caller);
+        let at_end = posted(&records);
+        assert_eq!(at_end.len(), 1);
+        assert_eq!((at_end[0].0, at_end[0].1), (100, RGFX_CB_OK));
+        landed.decoded();
+        assert_eq!(posted(&records), at_end);
+        assert!(
+            ends.lock().is_empty(),
+            "no completion went ahead of its end"
+        );
+    }
+
+    /// A decode told of as done once a later buffer of its queue is committed, its own
+    /// `CB_SCHEDULED` posted before that, posts its `CB_COMPLETE` alone: the later buffer waits for
+    /// an event, and its `CB_SUBMITTED` and `CB_SCHEDULED` go at its scheduling, not at the decode
+    #[test]
+    fn a_completion_at_a_decode_leaves_a_waiting_buffers_records_to_its_scheduling() {
+        const SUB: u32 = RGFX_EVT_CB_SUBMITTED;
+        const SCHED: u32 = RGFX_EVT_CB_SCHEDULED;
+        let (mut r, seen, records, _) = video_posting();
+        let event = RgfxSharedEventCreate {
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+                0,
+            ),
+            obj_id: 50,
+            initial_value: 0,
+        };
+        assert_eq!(r.dec.decode(&r.device, event.as_bytes()).unwrap(), Ok(()));
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&before);
+        (r.dec).set_submitted_sink(Arc::new(move |m| sink.lock().push((SUB, m.cb_obj_id))));
+        let sink = Arc::clone(&before);
+        (r.dec).set_scheduled_sink(Arc::new(move |m| sink.lock().push((SCHED, m.cb_obj_id))));
+        let decode = writes_cached_video(101, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &decode).unwrap(), Ok(()));
+        assert_eq!(*before.lock(), [(SCHED, 101)], "as it is committed");
+        r.p.world().hold_submissions();
+        let mut waits = event_op(RGFX_OP_WAIT_EVENT, 50, 1);
+        waits.extend(op(RGFX_OP_SUBMITTED, &[]));
+        let waits = command_buffer_message(102, 2, &waits);
+        assert_eq!(r.dec.decode(&r.device, &waits).unwrap(), Ok(()));
+
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        landed.decoded();
+        assert_eq!(posted(&records), [(101, RGFX_CB_OK, 0, 0)]);
+        assert_eq!(before.lock().len(), 1, "buffer 102 still waits");
+        r.p.world().release_submissions();
+        assert_eq!(before.lock()[1..], [(SUB, 102), (SCHED, 102)]);
+        r.p.world().complete_all(CompleteOn::Caller);
     }
 
     /// A command buffer of a decode alone whose fill the platform refused at its begin, the CPU
@@ -11471,6 +11662,103 @@ pub(super) mod tests {
         (m.header.r#type, m.cb_obj_id, m.header.seqno)
     }
 
+    #[test]
+    fn a_glance_scans_only_the_surface_span_under_the_shared_locks() {
+        let used = |block_offset| {
+            let u = RgfxOpSurfaceUse {
+                block_offset,
+                cpu_gen: 7,
+                flags: 1,
+                reserved_14: 0,
+            };
+            op(RGFX_OP_SURFACE_USE, u.as_bytes())
+        };
+        let group = [used(32), used(64), used(32)].concat();
+        let before = render_ops().repeat(32);
+        let after = [render_ops(), op(RGFX_OP_SUBMITTED, &[])].concat();
+        let ops = [before.as_slice(), &group, &after].concat();
+        let glance = Glance::of(&ops);
+        assert_eq!(glance.surface_ops, group.as_slice());
+        assert_eq!(glance.used_blocks().collect::<Vec<_>>(), [32, 64, 32]);
+        assert!(glance.asks);
+        assert!(Glance::of(&before).surface_ops.is_empty());
+        assert!(Glance::of(&[]).surface_ops.is_empty());
+    }
+
+    #[test]
+    fn a_glance_observes_every_reachable_surface_even_in_a_split_or_short_stream() {
+        let used = |block_offset| {
+            let u = RgfxOpSurfaceUse {
+                block_offset,
+                ..RgfxOpSurfaceUse::default()
+            };
+            op(RGFX_OP_SURFACE_USE, u.as_bytes())
+        };
+        let ops = [
+            op(RGFX_OP_ENCODER_END, &[]),
+            used(5),
+            op(RGFX_OP_SCHEDULED_WANTED, &[]),
+            op(RGFX_OP_SURFACE_USE, &[]),
+            op(RGFX_OP_WAIT_EVENT, &[]),
+            used(7),
+            op(RGFX_OP_SUBMITTED, &[]),
+            vec![0; 8],
+            used(9),
+        ]
+        .concat();
+        // The zero-length header stops both scans. An in-range header
+        // with a short body drops that body alone, as at the take.
+        for end in 0..=ops.len() {
+            let prefix = &ops[..end];
+            let taken = take(prefix, |_| false, |_| true);
+            let glance = Glance::of(prefix);
+            assert_eq!(glance.asks, taken.asks);
+            assert_eq!(glance.wanted, taken.wanted);
+            assert_eq!(glance.waits, taken.waits);
+            assert_eq!(glance.uses().collect::<Vec<_>>(), taken.uses);
+        }
+        assert_eq!(Glance::of(&ops).used_blocks().collect::<Vec<_>>(), [5, 7]);
+    }
+
+    /// The surfaces' checks are asked about every use a scan of the whole stream finds, and in its
+    /// order, so that they refuse what they would refuse there: in each stream of up to five ops
+    /// drawn from uses, one cut short, other ops, and headers that end the walk.
+    #[test]
+    fn a_glance_finds_the_uses_a_scan_of_the_whole_stream_does() {
+        let used = |block_offset| RgfxOpSurfaceUse {
+            block_offset,
+            ..RgfxOpSurfaceUse::default()
+        };
+        let header = |len| {
+            let tag = RGFX_OP_SURFACE_USE;
+            (RgfxOpHeader { tag, flags: 0, len }).as_bytes().to_vec()
+        };
+        let pieces = [
+            op(RGFX_OP_SURFACE_USE, used(5).as_bytes()),
+            op(RGFX_OP_SURFACE_USE, used(7).as_bytes()),
+            op(RGFX_OP_SURFACE_USE, &[]),
+            op(RGFX_OP_ENCODER_END, &[]),
+            op(0x0fff, &op(RGFX_OP_SURFACE_USE, used(9).as_bytes())),
+            header(0),
+            header(RGFX_OP_BODY_OFFSET + 4),
+            header(1 << 20),
+        ];
+        let (mut streams, mut found) = (vec![Vec::new()], 0);
+        for _ in 0..5 {
+            let longer = |s: &Vec<u8>| pieces.each_ref().map(|piece| [&s[..], piece].concat());
+            streams = streams.iter().flat_map(longer).collect();
+            for ops in &streams {
+                let whole: Vec<_> = op_bodies(ops)
+                    .filter(|&(tag, _)| tag == RGFX_OP_SURFACE_USE)
+                    .filter_map(|(_, body)| read::<RgfxOpSurfaceUse>(body))
+                    .collect();
+                assert_eq!(Glance::of(ops).uses().collect::<Vec<_>>(), whole, "{ops:?}");
+                found += whole.len();
+            }
+        }
+        assert!(found > 0);
+    }
+
     /// What the answer on a doorbell's thread kept on queue 1, let go of; whether there was any.
     fn let_go_of_answer(dec: &GraphicsDecoder<FakePlatform>) -> bool {
         let counts = dec.queue_counts(1).unwrap();
@@ -11564,29 +11852,39 @@ pub(super) mod tests {
     }
 
     /// A buffer that uses a block whose `SURFACE_PAGES` the surface worker is still carrying out
-    /// is not answered on a doorbell's thread, with nothing taken, while another block's does not
-    /// hold it; once its block is settled it is
+    /// is not answered on a doorbell's thread, with nothing taken, wherever in its stream it uses
+    /// it, while another block's does not hold it; once its block is settled it is.
     #[test]
     fn a_buffer_using_a_block_still_being_made_is_not_answered_at_the_doorbell() {
         let (p, mut dec, posted) = posting(false);
         create_events(&p, &mut dec, 0);
         const BLOCK: u64 = 0x5_0000;
-        let used = RgfxOpSurfaceUse {
-            block_offset: BLOCK,
-            cpu_gen: 0,
-            flags: 0,
-            reserved_14: 0,
+        let used = |block_offset| {
+            let used = RgfxOpSurfaceUse {
+                block_offset,
+                ..RgfxOpSurfaceUse::default()
+            };
+            op(RGFX_OP_SURFACE_USE, used.as_bytes())
         };
-        let mut ops = op(RGFX_OP_SURFACE_USE, used.as_bytes());
-        ops.extend(render_ops());
-        ops.extend(op(RGFX_OP_SUBMITTED, &[]));
-        let message = command_buffer_message(180, 110, &ops);
+        let (block, settled) = (used(BLOCK), used(BLOCK + 0x2_0000));
+        let (draw, ask) = (render_ops(), op(RGFX_OP_SUBMITTED, &[]));
+        let message = command_buffer_message(180, 110, &[&block[..], &draw, &ask].concat());
         let settle = dec.begin_surface_pages(BLOCK);
-        assert!(
-            !answer(&dec, &message, &posted, true),
-            "its block is unsettled"
-        );
-        assert!(!let_go_of_answer(&dec), "nothing taken");
+        for ops in [
+            [&block[..], &draw, &draw],
+            [&draw, &block, &draw],
+            [&draw, &draw, &block],
+            [&settled, &block, &settled],
+            [&settled, &draw, &block],
+            [&block, &draw, &settled],
+        ] {
+            let message = command_buffer_message(180, 110, &[&ops.concat()[..], &ask].concat());
+            assert!(
+                !answer(&dec, &message, &posted, true),
+                "its block is unsettled"
+            );
+            assert!(!let_go_of_answer(&dec), "nothing taken");
+        }
         drop(settle);
         let other = dec.begin_surface_pages(BLOCK + 0x1_0000);
         assert!(answer(&dec, &message, &posted, true), "another block's");
@@ -14135,6 +14433,7 @@ pub(super) mod tests {
         ledger.take(
             1,
             0x2_0000,
+            crate::pool::BlockHolds::Anything,
             Box::new(move |taken| {
                 let _ = tx.send(taken);
             }),

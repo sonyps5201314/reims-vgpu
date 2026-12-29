@@ -2,14 +2,14 @@
 //! decoders and encoders hold, by the [`GpuSource`] they are made with.
 //!
 //! - **Why.** An idle primary context holds a GPU's clocks. **Measured** with a Vulkan load beside
-//!   it (2026-12-25): on an RTX 2080 a load that fills the GPU ran in P2 with its memory at
-//!   6,800 MHz while the context was retained, 3.2 % longer than in P0 at 7,000 MHz, where it ran
-//!   before the retain and at once after the release. `cuInit` alone changed nothing, so libcuda
+//!   it (2026-12-25), for about 8 s from the retain on: on an RTX 2080 a load that fills the GPU
+//!   ran in P2 with its memory at 6,800 MHz while the context was retained, 3.2 % longer than in
+//!   P0 at 7,000 MHz, where it ran before the retain and at once after the release. `cuInit` alone changed nothing, so libcuda
 //!   stays loaded and initialised. An RTX 3090 did the same, 9,501 of 9,751 MHz and up to 2.7 %
-//!   longer. On an RTX 5080 a retained context changed no such load's clocks. A load that leaves the
-//!   GPU idle most of the time is the other way round, as the context holds the clocks up: 0.166 ms
-//!   a command buffer beside it and 0.42 to 0.67 ms without it on the RTX 3090, 0.348 and 0.512 ms
-//!   on the RTX 2080. Without it such a load has the clocks a native host gives it.
+//!   longer. On an RTX 5080 a retained context changed no such load's clocks. In a guest the RTX
+//!   2080's memory stayed at 6,800 MHz for minutes, at about 1 % longer. A load that leaves the GPU
+//!   idle most of the time has its clocks held up for the first seconds alone: an RTX 5080 was at
+//!   its lowest state 19 to 21 s after the retain, the context still there (docs/video/nvidia.md).
 //! - **Opened** as the first lease is taken, on a thread of its own: the retain took 0.09 to
 //!   0.3 s on those GPUs, and up to 0.7 s on a busy host. What needs the GPU waits for it
 //!   ([`Lease::gpu`]): a session's first decode, or an encoder's make. A thread that others wait
@@ -27,7 +27,7 @@
 //! - **A limit.** A session a guest's app keeps open without using it, a paused video's, holds its
 //!   lease, and with it the context and the GPU's clocks.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::core::runtime::{Bell, MonoTime, Runtime, park_for_good};
@@ -350,6 +350,12 @@ impl<T: Send + Sync + 'static> Lease<T> {
         }
     }
 
+    /// Whether the [`OnDemand`] it was taken of is still there: without it the context goes with
+    /// the last lease.
+    fn has_owner(&self) -> bool {
+        !self.shared.state.lock().gone
+    }
+
     /// Whether [`Self::gpu`] would wait: the GPU is neither open nor failed to open.
     pub fn is_opening(&self) -> bool {
         !matches!(
@@ -407,6 +413,32 @@ impl<T: Send + Sync + 'static> Drop for Lease<T> {
         drop(gone);
         if watch {
             shared.watch();
+        }
+    }
+}
+
+/// Runs `work` up to `times` times on the open GPU of `lease`, each with its number, until it
+/// answers `false`: a thread's work that no session waits for, each time a step of the exit gate
+/// ([`Runtime::exit_step_at`]). It ends where the session's lease, or the GPU's owner, went, and a
+/// lease is held for each run alone, so that the work keeps the context open no longer than the one
+/// run a session's end finds it in; what a run left on the GPU goes with the context, after it
+/// ([`OnDemand::new`]'s `before_let_go`).
+pub(crate) fn optional_work<T: Send + Sync + 'static>(
+    runtime: &dyn Runtime,
+    lease: &Weak<Lease<T>>,
+    times: usize,
+    mut work: impl FnMut(usize, &Arc<T>) -> bool,
+) {
+    for n in 0..times {
+        let Some(_step) = runtime.exit_step() else {
+            park_for_good()
+        };
+        let Some(lease) = lease.upgrade().filter(|lease| lease.has_owner()) else {
+            return;
+        };
+        let Ok(gpu) = lease.gpu() else { return };
+        if !work(n, &gpu) {
+            return;
         }
     }
 }

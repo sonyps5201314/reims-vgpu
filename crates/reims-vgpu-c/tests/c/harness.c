@@ -129,9 +129,10 @@ static void check_graphics(void) {
                                NULL,
                                NULL,
                                NULL,
+                               NULL,
                                NULL};
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
         NULL};
     RvgGraphicsDevice *d = NULL;
     graphics_raised = 0;
@@ -219,6 +220,8 @@ static void check_graphics(void) {
     /* A VM stopped for a full disk is told to the windows, which this device has none of. */
     rvg_graphics_device_disk_full(d, true);
     rvg_graphics_device_disk_full(d, false);
+    rvg_graphics_device_disk_waits(d, true);
+    rvg_graphics_device_disk_waits(d, false);
     rvg_graphics_device_vm_failed(d, true);
     rvg_graphics_device_vm_failed(d, false);
     /* The display read back: 1920 x 1080 with no window, and with no scanout it shows black, B,
@@ -264,7 +267,7 @@ static void check_displays(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
         NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
@@ -408,7 +411,7 @@ static void check_snapshot(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
         NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
@@ -447,6 +450,9 @@ static void check_snapshot(void) {
     rvg_graphics_device_release(d);
 
     d = NULL;
+    c.guest_cpu_emulated = 2;
+    CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
+    c.guest_cpu_emulated = 1;
     c.loads_snapshot = 2;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
     c.loads_snapshot = 1;
@@ -555,7 +561,7 @@ static void check_memory_files(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0,
+        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0,
         NULL};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
@@ -722,7 +728,7 @@ static int refused_create(void) {
     memset(&cb, 0, sizeof cb);
     cb.struct_size = sizeof cb;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        sizeof c, &cb, NULL, &map, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
     CHECK(d == NULL);
@@ -751,7 +757,7 @@ static int many_opens(void) {
         memset(&cb, 0, sizeof cb);
         cb.struct_size = sizeof cb;
         RvgGraphicsDeviceConfig c = {
-            sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+            sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0, 0};
         RvgGraphicsDevice *d = NULL;
         CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
         CHECK(d != NULL);

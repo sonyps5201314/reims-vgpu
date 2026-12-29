@@ -1293,26 +1293,6 @@ bool misfits(const RgfxSurfaceShadow &view, size_t plane, uint64_t texel)
 	return view.inPlace && (p.offset % texel != 0 || p.pitch % texel != 0);
 }
 
-// The mark of a surface the kext gave a block for an ask that looked at its resident pages
-// (RgfxRegion::SurfacePagesLookFn). The look goes through the surface's pages, about 0.2 ms for
-// each 4 MiB, and the kext uses it only where it makes the block, so a later ask, which finds the
-// block as a rule, goes without it. Where a later ask makes a block all the same, a surface with a
-// few resident pages has them named at once, not deferred: the same pixels, later. The mark
-// lies on the process's object of the surface and goes with it, so a surface that takes an ended
-// one's ID or address is looked at.
-char kPagesLookedAtKey;
-
-bool pagesLookedAt(IOSurfaceRef surface)
-{
-	return objc_getAssociatedObject((__bridge id)surface, &kPagesLookedAtKey) != nil;
-}
-
-void notePagesLookedAt(IOSurfaceRef surface)
-{
-	objc_setAssociatedObject((__bridge id)surface, &kPagesLookedAtKey, @YES,
-	                         OBJC_ASSOCIATION_RETAIN);
-}
-
 /// The process's GPU view of every plane of `surface`, made (and, a copy, synced) on first use,
 /// for a texture over plane `viewed` of `texel` bytes a texel (viewTexel). `beside`: the copy in a
 /// block of the process's own that such a texture takes where the view in place does not fit it
@@ -1423,12 +1403,9 @@ std::shared_ptr<RgfxSurfaceShadow> shadowFor(IOSurfaceRef surface, size_t viewed
 		RgfxSurfacePagesLayout layout = {};
 		const bool laidOut = pagesLayout(surface, own, &layout);
 		RgfxRegion::PagesAnswer answer = RgfxRegion::kPagesRefused;
-		bool look = !pagesLookedAt(surface);
 		sharedBlock = region->acquireSurfacePages(IOSurfaceGetBaseAddress(surface), ownLength,
 		                                          ownSize, surfaceId, cacheable,
-		                                          laidOut ? &layout : nullptr, &answer, &look);
-		if (look)
-			notePagesLookedAt(surface);
+		                                          laidOut ? &layout : nullptr, &answer);
 		if (sharedBlock.block.ok) {
 			shadow->inPlace = true;
 			// Whoever made the block decided: a block another holder made cached is cached
@@ -2502,19 +2479,26 @@ void RgfxSurfaceBindings::rebind(NSUInteger index, __unsafe_unretained id textur
 	}
 }
 
-void RgfxSurfaceBindings::resident(__unsafe_unretained id resource)
+RgfxSurfaceBindings::Residency RgfxSurfaceBindings::classify(__unsafe_unretained id resource)
 {
 	if (resource == nil)
-		return;
+		return Residency::None;
 	if (rgfxSurfaceView(resource) == nullptr &&
 	    !(RgfxMemoryShadow::anyLive() && rgfxShadowOf(resource) != nullptr))
-		return;
+		return Residency::None;
+	return Residency::CheckTexture;
+}
+
+void RgfxSurfaceBindings::resident(__unsafe_unretained id resource, Residency &kind)
+{
 	for (const Resident &r : m_resident) {
 		if (r.resource == resource)
 			return;
 	}
-	const bool texture = [resource conformsToProtocol:@protocol(MTLTexture)];
-	m_resident.push_back({resource, texture, false});
+	if (kind == Residency::CheckTexture)
+		kind = [resource conformsToProtocol:@protocol(MTLTexture)] ? Residency::Texture
+		                                                            : Residency::Buffer;
+	m_resident.push_back({resource, kind == Residency::Texture, false});
 	m_changed = true;
 }
 
@@ -2606,14 +2590,12 @@ RgfxRegion *rgfxIOSurfaceWritesRegion(const std::vector<std::shared_ptr<void>> &
 	return nullptr;
 }
 
-void rgfxIOSurfaceWritesPosted(RgfxRegion *region, const std::vector<std::shared_ptr<void>> &writes,
-                               uint64_t queueObjId, uint64_t seqno)
+// The surfaces of `writes` with shared blocks in `region`, each once: a process's own block names
+// no surface the kext knows, and no other process reads it.
+static std::vector<RgfxSurfaceShadow *>
+rgfxSharedWrites(RgfxRegion *region, const std::vector<std::shared_ptr<void>> &writes)
 {
-	// Two words a surface: its shared block and its IOSurfaceID. A process's own block names no
-	// surface the kext knows, and no other process reads it.
 	std::vector<RgfxSurfaceShadow *> named;
-	std::vector<uint64_t> words;
-	words.reserve(writes.size() * 2);
 	for (const auto &w : writes) {
 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
 		if (!s->shared || s->region != region ||
@@ -2621,9 +2603,32 @@ void rgfxIOSurfaceWritesPosted(RgfxRegion *region, const std::vector<std::shared
 			continue;
 		}
 		named.push_back(s);
+	}
+	return named;
+}
+
+static std::vector<uint64_t> rgfxWriteWords(const std::vector<RgfxSurfaceShadow *> &named)
+{
+	std::vector<uint64_t> words;
+	words.reserve(named.size() * 2);
+	for (const RgfxSurfaceShadow *s : named) {
 		words.push_back(s->block.offset);
 		words.push_back(s->surfaceId);
 	}
+	return words;
+}
+
+std::vector<uint64_t> rgfxIOSurfaceWriteWords(RgfxRegion *region,
+                                              const std::vector<std::shared_ptr<void>> &writes)
+{
+	return rgfxWriteWords(rgfxSharedWrites(region, writes));
+}
+
+void rgfxIOSurfaceWritesPosted(RgfxRegion *region, const std::vector<std::shared_ptr<void>> &writes,
+                               uint64_t queueObjId, uint64_t seqno)
+{
+	const std::vector<RgfxSurfaceShadow *> named = rgfxSharedWrites(region, writes);
+	const std::vector<uint64_t> words = rgfxWriteWords(named);
 	region->noteSurfaceWrites(queueObjId, seqno, words.data(),
 	                          static_cast<uint32_t>(words.size() / 2));
 	// The kext moved each surface's seed for the GPU's write, which a copy holds: the copy now

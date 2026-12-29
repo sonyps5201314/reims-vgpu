@@ -28,6 +28,22 @@ pub(crate) mod compile_helper;
 pub fn free_memory_beside_guest() -> Option<u64> {
     compile_helper::room_of_host()
 }
+/// What the host can give now, in bytes, the guest's RAM not resident yet included, so never less
+/// than [`free_memory_beside_guest`], and read at once; `None` where the OS does not say.
+pub fn free_memory() -> Option<u64> {
+    compile_helper::free_memory()
+}
+/// The host's physical memory, in bytes; `None` where the OS does not say.
+pub fn host_memory() -> Option<u64> {
+    compile_helper::host_memory()
+}
+/// What a VM leaves a host of `host` bytes of memory for itself, past the guest's RAM: 2 GiB and a
+/// sixteenth, or 2 GiB where the OS does not say. The one figure of what a device whose GPU shares
+/// the host's memory may hold (`rt_platform::device`) and of the host's copies of a program's pages
+/// (`reims-vgpu`'s `graphics::decode::surface_pages::copy_room`).
+pub fn kept_for_host(host: Option<u64>) -> u64 {
+    (2 << 30) + (host.unwrap_or(0) >> 4)
+}
 /// The longest a pipeline compile's helper process may run, its time cap: also the most the
 /// device's reset waits for the GPU work committed before it (`reims-vgpu`'s graphics device's
 /// settle).
@@ -72,7 +88,7 @@ pub(crate) fn write_stderr(bytes: &[u8]) {
     let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
 }
 /// Work other than a compile in the library's helper program (`os/helper_work.rs`).
-pub use helper_work::{HelperWork, ask_helper};
+pub use helper_work::{HelperProcess, HelperWork, ask_helper};
 
 #[cfg(unix)]
 use home::cache_directory as host_cache_directory;
@@ -124,6 +140,10 @@ pub(crate) use host_os::keep_thread_name;
 /// more is followed by a trim of the heap on another, which hands back to Linux the memory the
 /// make's translation left free (`os/linux/heap_trim.rs`). Nothing on other hosts.
 pub use host_os::make_ended;
+/// How many files the process may have open, which a dma-buf's import takes one of for as long as it
+/// lives (`os/linux.rs`).
+#[cfg(target_os = "linux")]
+pub(crate) use host_os::open_file_limit;
 /// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
 /// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
 #[cfg(target_os = "linux")]
@@ -142,7 +162,7 @@ pub fn ask_wake_slice() {}
 pub(crate) use host_os::thread_cpu_ns;
 /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
 /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
-/// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+/// on macOS, and from a process thread snapshot and `GetThreadTimes` on Windows
 /// (`os/<os>/thread_times.rs`).
 pub(crate) use host_os::thread_times;
 /// The views mapped from their files as more than one dma-buf holds, and the most runs of one, on

@@ -1,7 +1,8 @@
-use super::super::tests::{filled, leftovers, names, raw_image, x86_vm};
+use super::super::tests::{arm64_vm, filled, leftovers, names, raw_image, x86_vm};
 use super::*;
 use crate::suspend::tests::{leave_with, use_up};
 use crate::testenv::Env;
+use std::path::PathBuf;
 
 /// A VM as a checkpoint works it, without a QEMU: what its guest has in memory, and each memory
 /// a start brought back.
@@ -18,6 +19,10 @@ struct Fake<'a> {
     stops: Option<&'a AtomicBool>,
     /// Whether its QEMU runs on after a snapshot.
     runs_on: bool,
+    /// The arguments of its QEMU.
+    args: Vec<String>,
+    /// Whether its suspend is refused, as its graphics or a device of the host's can.
+    refuses: bool,
 }
 
 impl<'a> Fake<'a> {
@@ -31,6 +36,8 @@ impl<'a> Fake<'a> {
             fails: 0,
             stops: None,
             runs_on: true,
+            args: Vec::new(),
+            refuses: false,
         }
     }
 }
@@ -44,12 +51,21 @@ impl Guest for Fake<'_> {
         Ok(())
     }
 
+    fn could_keep(&self, kept: &[PathBuf]) -> Result<()> {
+        suspend::could_keep(self.vm, &self.args, kept)
+    }
+
     fn free(&self) -> Result<u64> {
         Ok(self.free)
     }
 
-    fn suspend(&mut self, _: &mut dyn FnMut(&str)) -> Result<()> {
+    fn suspend(&mut self, progress: &mut dyn FnMut(&str)) -> Result<()> {
         assert!(self.up);
+        if self.refuses {
+            progress(BUSY);
+            bail!("its graphics can't be saved");
+        }
+        progress(suspend::SAVING);
         leave_with(self.vm, self.memory);
         self.up = false;
         if let Some(stop) = self.stops {
@@ -88,6 +104,9 @@ impl Guest for Fake<'_> {
         super::super::delete(self.vm, &s.name, &mut |_| {}).map(drop)
     }
 }
+
+/// What a suspend can say before it is refused.
+const BUSY: &str = "the VM is busy: trying again for up to 20 seconds";
 
 /// No Ctrl-C.
 static GO: AtomicBool = AtomicBool::new(false);
@@ -152,6 +171,37 @@ fn a_vm_goes_back_to_what_was_open_then_and_forth_again() {
     assert_eq!(guest.back, ["a letter", "a letter, longer"]);
     assert_eq!(disk(&vm), filled(b'b'));
     assert_eq!(names(&vm).len(), 3, "the one it went back to stays");
+}
+
+/// A snapshot of a running VM, and a way back, say that they keep it as it is once its save begins,
+/// and not where the suspend is refused
+#[test]
+fn a_snapshot_says_that_it_begins_once_nothing_refuses_it() {
+    let env = Env::new("checkpoint-begins");
+    let vm = x86_vm(&env, None);
+    one_then_more(&vm, "open");
+    let mut guest = Fake::new(&vm, "open");
+    for refuses in [true, false] {
+        guest.refuses = refuses;
+        for (back, begins) in [
+            (false, "taking a snapshot of it as it runs: "),
+            (true, "keeping it as it is now first, "),
+        ] {
+            let mut said = Vec::new();
+            let say = &mut |l: &str| said.push(l.to_string());
+            let refused = match back {
+                false => take_running(&vm, Some("two"), &mut guest, say, &GO).is_err(),
+                true => go_back(&vm, "one", &mut guest, say, &GO).is_err(),
+            };
+            assert_eq!(refused, refuses, "{begins}");
+            if refuses {
+                assert_eq!(said, [BUSY], "{begins}");
+            } else {
+                assert!(said[0].starts_with(begins), "{said:?}");
+                assert_eq!(said[1], suspend::SAVING);
+            }
+        }
+    }
 }
 
 /// Of the presents that ways back kept, the newest stays, and one that got a name of its own. The
@@ -271,6 +321,25 @@ fn a_vm_that_was_suspended_starts_again_whatever_fails() {
     assert_eq!(disk(&vm), filled(b'b'));
 }
 
+/// An arm64 VM's snapshot as it runs is taken whatever of its own files QEMU doesn't read is there:
+/// the auxiliary storage its restore left, and the configuration of its firmware
+#[test]
+fn an_arm64_vm_is_kept_as_it_runs_whichever_files_it_has() {
+    for (aux, config) in [(true, true), (true, false), (false, false)] {
+        let env = Env::new("checkpoint-arm64");
+        let vm = arm64_vm(&env);
+        std::fs::write(vm.aux_trimmed(), b"nvram").unwrap();
+        if !aux {
+            std::fs::remove_file(vm.dir.join("aux.img")).unwrap();
+        }
+        if config {
+            std::fs::write(vm.ambrosia_config(), b"a bundle").unwrap();
+        }
+        let guest = Fake::new(&vm, "open");
+        ready(&vm, &guest, 1).unwrap();
+    }
+}
+
 /// What a snapshot of a running VM can't be taken of, or has no room for, is refused before the
 /// guest stands still, with how to take one of the VM shut down; and one without memory is
 /// nothing to go back to.
@@ -302,6 +371,18 @@ fn a_snapshot_of_a_running_vm_that_cannot_be_is_refused_first() {
     assert!(guest.up && guest.back.is_empty());
     guest.free = one - 1;
     assert!(ready(&vm, &guest, 1).is_err());
+    // A disk of the user's own arguments, which no snapshot keeps.
+    let more = env.root.join("more.img");
+    std::fs::write(&more, "more").unwrap();
+    guest.free = u64::MAX;
+    guest.args = vec![format!("file={},format=raw,if=none", more.display())];
+    let e = take_running(&vm, Some("on"), &mut guest, &mut |_| {}, &none).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("more.img too, which no snapshot keeps"),
+        "{e}"
+    );
+    assert!(guest.up && guest.back.is_empty());
     drop(guest);
     vm.config.disk = env.root.join("elsewhere.img");
     let guest = Fake::new(&vm, "open");

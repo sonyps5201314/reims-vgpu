@@ -61,8 +61,9 @@ use parking_lot::RwLock;
 use reims_vgpu_graphics::DOORBELL_BUFFERS;
 use reims_vgpu_vulkan::core::collections::KeyBuild;
 use reims_vgpu_vulkan::core::host::HostPtr;
-use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::EscapedCopies;
+use reims_vgpu_vulkan::core::platform::icb::LiveCommands;
+use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::lane::Lane;
@@ -168,7 +169,8 @@ impl Drop for QueueCounts {
 /// Where a buffer over the guest's memory has its contents, as the host reaches them: `length`
 /// bytes from `at`, past `ram` where it has one (a byte of a block of the guest's Shared pool,
 /// which the buffer's heap keeps, or of a pages block's view, which the buffer keeps mapped), else
-/// at region offset `at`. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
+/// at region offset `at`. A buffer over a view whose pages no one address has
+/// ([`SurfaceView::first`](super::surface_pages::SurfaceView::first)) has none. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestBytes {
     /// The first byte `at` counts from; `None` for the region's.
@@ -209,6 +211,9 @@ pub(crate) struct Entry<P: Platform> {
     /// A buffer whose contents are the guest's bytes: where they lie, which `span` names only for
     /// a buffer over its own block (`BUFFER_OVER_HOST_MEMORY`); `None` for any other object.
     pub(crate) bytes: Option<GuestBytes>,
+    /// Where a buffer over a pages block (`BUFFER_OVER_PAGES`) starts in the block's pages; `None`
+    /// for any other object.
+    pub(crate) in_view_at: Option<u64>,
     /// A buffer over a block's surface view (`BUFFER_OVER_SURFACE_PAGES`), whose drop may be the
     /// last hold of the view's mapping and lets go of an import, and gives back nothing the guest
     /// picked (the host places it): it is let go of on the surface worker
@@ -289,6 +294,7 @@ impl<P: Platform> Entry<P> {
             queue: None,
             ram: None,
             bytes: None,
+            in_view_at: None,
             over_view: false,
             icb_dropped: None,
             dispatched: AtomicBool::new(false),
@@ -326,6 +332,13 @@ impl<P: Platform> Entry<P> {
     /// The entry, a buffer whose contents are the guest's `bytes` (the field `bytes`).
     pub(crate) fn with_bytes(mut self, bytes: Option<GuestBytes>) -> Self {
         self.bytes = bytes;
+        self
+    }
+
+    /// The entry, a buffer that starts `at` bytes into its pages block's pages (the field
+    /// `in_view_at`).
+    pub(crate) fn in_view_at(mut self, at: u64) -> Self {
+        self.in_view_at = Some(at);
         self
     }
 
@@ -779,6 +792,18 @@ pub(super) fn name_for_loss<P: Platform>(id: u64, entry: &Entry<P>) {
     super::super::fault_walk::name(id, object);
     if let Some(cpu) = (entry.managed.as_ref()).and_then(|copy| copy.cpu.as_ref()) {
         super::super::fault_walk::name(id, TableObject::<P>::ManagedCopy(cpu));
+    }
+}
+
+impl<P: Platform> LiveCommands<P> for Context<P> {
+    fn live_commands(&self) -> Vec<P::Icb> {
+        let mut held = Vec::new();
+        self.for_each_live(|_, entry| {
+            if let ObjHandle::Icb(icb) = &entry.handle {
+                held.push(icb.clone_ref());
+            }
+        });
+        held
     }
 }
 

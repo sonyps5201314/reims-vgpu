@@ -170,7 +170,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use metal2vulkan::metal::{
-    CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
+    BarrierScope, CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
 };
 use metal2vulkan_runtime as rt;
 
@@ -187,7 +187,7 @@ use crate::recorder::recorded;
 
 use super::blit::{Stop, report};
 use super::command::{Kept, OpenMark};
-use super::compute::{declared, resource_usage, size, slots, small};
+use super::compute::{declared, resource, resource_usage, size, slots, small};
 use super::copied::Used;
 use super::diag::{Point, Target, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
@@ -499,6 +499,27 @@ impl RtRenderEncoder {
         (sel, functions)
     }
 
+    /// Encodes `cmd` again, which `stop` stopped as the encoder declares no buffer its functions
+    /// encode commands into, once it declared those of its guest's process (`super::icb`'s docs, "A
+    /// buffer nothing declares"): what stops it then, `stop` where the process holds none.
+    #[cold]
+    fn declared(
+        &self,
+        open: &mut Open,
+        cmd: &RenderCmd<'_, RtPlatform>,
+        stop: Stop,
+    ) -> Option<Stop> {
+        let Some(e) = open.rt.as_mut() else {
+            return Some(stop);
+        };
+        let process = open.kept.process();
+        match process.declared(cmd.selector(), |icb, usage| e.use_resource(icb, usage)) {
+            Ok(true) => self.command(open, cmd).err(),
+            Ok(false) => Some(stop),
+            Err(stop) => Some(stop),
+        }
+    }
+
     /// Encodes `cmd` but `endEncoding`, which the caller ends.
     fn command(&self, open: &mut Open, cmd: &RenderCmd<'_, RtPlatform>) -> Result<(), Stop> {
         let Open {
@@ -739,7 +760,18 @@ impl RtRenderEncoder {
                 let range = super::icb::commands(execution_range)?;
                 e.execute_commands_in_buffer(indirect_command_buffer.rt(), range)?;
             }
-            RenderCmd::MemoryBarrierWithScope { .. } => e.memory_barrier()?,
+            // rt takes no stages: each barrier orders every stage.
+            RenderCmd::MemoryBarrierWithScope { scope, .. } => {
+                match u32::try_from(scope).map(BarrierScope::try_from) {
+                    Ok(Ok(scope)) => e.memory_barrier_with_scope(scope)?,
+                    // A scope Metal has no name for: a barrier over everything.
+                    _ => e.memory_barrier()?,
+                }
+            }
+            RenderCmd::MemoryBarrierWithResources { resources, .. } => {
+                let resources: Vec<_> = resources.iter().flatten().map(resource).collect();
+                e.memory_barrier_with_resources(&resources)?;
+            }
             RenderCmd::SetBlendColorRed {
                 red,
                 green,
@@ -1540,6 +1572,12 @@ impl RtObj<RtRenderEncoder> {
             // A refusal is reported once. After a refused bind, its draw still sees the encoder's
             // existing binding, and only commands that have yet to run go to encode.
             if let Err(stop) = done {
+                // The encoder declares what its functions encode into, and the draw goes again.
+                if super::icb::undeclared(&stop) {
+                    drop(open);
+                    drop(held);
+                    return Some(encode_each(self, &run[i..]));
+                }
                 let cmd = (entry.first())
                     .filter(|_| binding)
                     .unwrap_or_else(|| entry.command());
@@ -1633,8 +1671,15 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
             if let Some(names) = open.naming.names() {
                 note_names(names, &cmd);
             }
-            let refused = (self.command(&mut open, &cmd).err())
-                .map(|stop| (self.refusal(open.pipeline.as_ref(), &cmd, &stop), stop));
+            let stopped =
+                (self.command(&mut open, &cmd).err()).and_then(
+                    |stop| match super::icb::undeclared(&stop) {
+                        true => self.declared(&mut open, &cmd, stop),
+                        false => Some(stop),
+                    },
+                );
+            let refused =
+                stopped.map(|stop| (self.refusal(open.pipeline.as_ref(), &cmd, &stop), stop));
             if ending && let Some(e) = open.rt.take() {
                 e.end_encoding();
                 open.mark.end();
@@ -1691,7 +1736,7 @@ mod tests {
         Buffer as _, Heap as _, Library as _, RenderPipeline as _, Texture as _,
     };
     use crate::core::platform::types::{
-        ClearColor, CommandBufferStatus, MtlSamplePosition, MtlSize, NsRange,
+        ClearColor, CommandBufferStatus, MtlOrigin, MtlSamplePosition, MtlSize, NsRange,
         VertexAmplificationViewMapping,
     };
     use crate::core::platform::values::IcbDesc;
@@ -2312,6 +2357,114 @@ mod tests {
                 })
                 .count();
             assert_eq!(wrong, 0, "pixels of {samples} samples each");
+        }
+    }
+
+    /// On the GPU the test holds: new stencil textures that a pass clears to 0 read 0, where white
+    /// colour textures lay before them and other stencil textures before those, all released. An
+    /// NVIDIA card (Turing, driver 620.85.02) reads such a stencil as 128, 130 and 132 where a
+    /// stencil texture's memory held an opaque white texture after an earlier stencil texture, so
+    /// macOS 26's icons, drawn through stencils, lost blocks of their pictures. rt keeps the
+    /// memory of depth and stencil textures apart from that of the others.
+    #[test]
+    fn new_stencils_where_white_textures_lay_read_their_clear_on_vulkan() {
+        const SIDE: u64 = 256;
+        const BYTES: u64 = SIDE * SIDE;
+        const TEXTURES: usize = 8;
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().expect("a Vulkan device");
+        let queue = device.new_command_queue().expect("a command queue");
+        let color = function(&device, COLOR, "render_color");
+        let white = vdesc_state_with(&device, &color, 12, |desc| {
+            // `MTLPixelFormatR8Unorm`.
+            desc.colors[0].1.pixel_format = 10;
+        });
+        let triangle = shared(&device, &vertices(&[[255; 4]]));
+        // `TEXTURES` new Private ones, of `ShaderRead` and `RenderTarget`, and for a colour format
+        // `ShaderWrite` too.
+        let textures = |pixel_format, usage| -> Vec<RtObj<RtTexture>> {
+            let desc = platform.texture_descriptor(&TextureDesc {
+                pixel_format,
+                width: SIDE,
+                height: SIDE,
+                usage,
+                resource_options: Some(2 << 4),
+                ..TextureDesc::default()
+            });
+            let new = || device.new_texture(&desc).expect("a target");
+            (0..TEXTURES).map(|_| new()).collect()
+        };
+        let cleared = |stencils: &[RtObj<RtTexture>]| {
+            for stencil in stencils {
+                let made = queue.command_buffer().expect("a command buffer");
+                let pass = RenderPassDesc {
+                    // A `Clear` load to 0.
+                    stencil: Some(AttachmentDesc {
+                        store_action: 1,
+                        ..AttachmentDesc::stencil(stencil)
+                    }),
+                    ..RenderPassDesc::default()
+                };
+                assert_eq!(run(&made, &pass, vec![]), CommandBufferStatus::COMPLETED);
+            }
+        };
+        // `MTLPixelFormatStencil8` is 253.
+        for round in 0..4 {
+            cleared(&textures(253, 5));
+            for target in &textures(10, 7) {
+                let made = queue.command_buffer().expect("a command buffer");
+                let pass = RenderPassDesc::of_color(AttachmentDesc {
+                    load_action: 2,
+                    store_action: 1,
+                    ..AttachmentDesc::color(target)
+                });
+                let draw = vec![
+                    RenderCmd::SetRenderPipelineState {
+                        pipeline_state: Some(&white),
+                    },
+                    RenderCmd::SetVertexBuffer {
+                        buffer: Some(&triangle),
+                        offset: 0,
+                        index: 0,
+                    },
+                    RenderCmd::Draw(Draw {
+                        primitive_type: TRIANGLE,
+                        vertices: Vertices::Run { start: 0, count: 3 },
+                        instances: Instances::One,
+                    }),
+                ];
+                assert_eq!(run(&made, &pass, draw), CommandBufferStatus::COMPLETED);
+            }
+            let stencils = textures(253, 5);
+            cleared(&stencils);
+            for (nth, stencil) in stencils.iter().enumerate() {
+                let read = device.new_buffer_of_length(BYTES, 0).expect("a buffer");
+                let made = queue.command_buffer().expect("a command buffer");
+                let blit = made.blit_encoder().expect("a blit encoder");
+                let copy = BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(stencil),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: MtlSize::new(SIDE, SIDE, 1),
+                    destination_buffer: Some(&read),
+                    destination_offset: 0,
+                    destination_bytes_per_row: SIDE,
+                    destination_bytes_per_image: BYTES,
+                    options: None,
+                };
+                assert_eq!(blit.encode(copy), Encoded::RECORDED);
+                assert_eq!(blit.encode(BlitCmd::EndEncoding), Encoded::RECORDED);
+                assert_eq!(made.commit(), Ok(()));
+                made.wait_until_completed();
+                assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
+                // SAFETY: a Shared buffer of `BYTES` bytes, read after the command buffer completed.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(read.contents().as_ptr::<u8>(), BYTES as usize)
+                };
+                let wrong = bytes.iter().filter(|&&byte| byte != 0).count();
+                assert_eq!(wrong, 0, "bytes of stencil {nth} of round {round}");
+            }
         }
     }
 
@@ -4953,13 +5106,180 @@ mod tests {
         assert!(refused.is_none(), "another size");
     }
 
+    /// A draw that reads the two-plane texture its own pass renders, behind each barrier an app puts
+    /// between it and the draw before it: what the pass renders reaches the planes only as it ends,
+    /// so the draw reads what they held before the pass, but where the barrier orders it after what
+    /// the pass rendered. Then it is refused, and counted as rt's gap: behind a barrier of a scope
+    /// with render targets, or over resources with the texture among them. A barrier of buffers, of
+    /// textures, or over another texture lets it draw. The first draw fills the target's top half,
+    /// and the second, over the other half, writes the colour it reads there.
+    #[test]
+    fn a_barrier_of_nothing_a_pass_renders_leaves_its_planes_readable_on_vulkan() {
+        use crate::core::platform::types::MtlScissorRect;
+        use crate::core::platform::values::{SurfaceFacts, SurfacePlane};
+        const VERTEX: &[u8] = include_bytes!("../../../../tests/shaders/vert.metallib");
+        const FILL: &[u8] = include_bytes!("../../../../tests/shaders/frag.metallib");
+        const READ: &[u8] = include_bytes!("../../../../tests/shaders/render_ftex.metallib");
+        /// `MTLPixelFormatRGB8_444_2P`, red its Cr code, green its Y and blue its Cb.
+        const FORMAT: u64 = 542;
+        const SIDE: u64 = 8;
+        const ROW: u64 = 256;
+        const CHROMA_AT: u64 = SIDE * ROW;
+        const GAP: &str = "Draw-AttachmentRead-StoredPlane";
+        // `MTLBarrierScopeBuffers`, `Textures` and `RenderTargets`.
+        const BUFFERS: u64 = 1;
+        const TEXTURES: u64 = 2;
+        const TARGETS: u64 = 4;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let surface = shared(&device, &[0; 4096]);
+        let planar = platform.texture_descriptor(&TextureDesc {
+            pixel_format: FORMAT,
+            width: SIDE,
+            height: SIDE,
+            usage: 5,
+            ..TextureDesc::default()
+        });
+        let at = SurfacePlane {
+            plane: 0,
+            offset: 0,
+            bytes_per_row: ROW,
+            planar: true,
+            facts: Some(SurfaceFacts {
+                pixel_format: u32::from_be_bytes(*b"444v"),
+                plane_count: 2,
+                width: SIDE,
+                height: SIDE,
+                chroma_offset: CHROMA_AT,
+                chroma_bytes_per_row: ROW,
+                ycbcr_matrix: None,
+            }),
+        };
+        let Some(target) = surface.new_texture_over_surface_plane(&planar, at) else {
+            eprintln!("SKIPPED: the device holds no second-plane array");
+            return;
+        };
+        let other = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: SIDE,
+            height: SIDE,
+            usage: 1,
+            ..TextureDesc::default()
+        }));
+        let other = other.expect("a texture");
+        let vertex = function(&device, VERTEX, "tri_vert");
+        let state = |bytes, name| {
+            let fragment = function(&device, bytes, name);
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+            let color = ColorAttachmentDesc {
+                pixel_format: FORMAT,
+                ..ColorAttachmentDesc::default()
+            };
+            desc.fields.colors = vec![(0, color)];
+            let state = device.new_render_pipeline_state_full(&desc);
+            state.expect("a render state").expect("a render state")
+        };
+        let (fill, read) = (state(FILL, "tri_frag"), state(READ, "render_ftex"));
+        let sampler = device.new_sampler_state(&SamplerDesc::default());
+        let sampler = sampler.expect("a sampler state");
+
+        let (stage_fragment, stage_vertex) = (2, 1);
+        let scope = |scope| RenderCmd::MemoryBarrierWithScope {
+            scope,
+            after: stage_fragment,
+            before: stage_fragment,
+        };
+        let buffers = [Some(ResourceRef::Buffer(&surface))];
+        let others = [Some(ResourceRef::Texture(&other)), None];
+        let targets = [
+            Some(ResourceRef::Texture(&other)),
+            Some(ResourceRef::Texture(&target)),
+        ];
+        let over = |resources| RenderCmd::MemoryBarrierWithResources {
+            resources,
+            after: stage_fragment,
+            before: stage_vertex,
+        };
+        let cases = [
+            ("buffers", scope(BUFFERS), false),
+            ("buffers and textures", scope(BUFFERS | TEXTURES), false),
+            ("render targets", scope(BUFFERS | TARGETS), true),
+            ("a scope with no name", scope(BUFFERS | 8), true),
+            ("a buffer", over(&buffers), false),
+            ("another texture", over(&others), false),
+            ("the target", over(&targets), true),
+        ];
+        // Red 0.2, green 0.4, blue 0.8: the codes 51, 102 and 204.
+        let held = ClearColor {
+            red: 0.2,
+            green: 0.4,
+            blue: 0.8,
+            alpha: 1.0,
+        };
+        for (name, barrier, refused) in cases {
+            let made = || queue.command_buffer().expect("a command buffer");
+            let done = CommandBufferStatus::COMPLETED;
+            assert_eq!(run(&made(), &pass_cleared(&target, 2, held), vec![]), done);
+            let half = |y| RenderCmd::SetScissorRect {
+                rect: MtlScissorRect {
+                    x: 0,
+                    y,
+                    width: SIDE,
+                    height: SIDE / 2,
+                },
+            };
+            let draws = |state, y| {
+                let state = RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(state),
+                };
+                [state, half(y), RenderCmd::primitives(TRIANGLE, 0, 3)]
+            };
+            let binds = [
+                RenderCmd::SetFragmentTexture {
+                    texture: Some(&target),
+                    index: 0,
+                },
+                RenderCmd::SetSamplerStates {
+                    stage: RenderStage::Fragment,
+                    samplers: &[Some(&sampler)],
+                    range: NsRange::new(0, 1),
+                },
+            ];
+            let cmds = (draws(&fill, 0).into_iter())
+                .chain([barrier])
+                .chain(binds)
+                .chain(draws(&read, SIDE / 2))
+                .collect();
+            let before = crate::rt_platform::diag::gaps_named(GAP);
+            assert_eq!(run(&made(), &pass(&target, 1), cmds), done, "{name}");
+            let counted = crate::rt_platform::diag::gaps_named(GAP) - before;
+            assert_eq!(counted, u64::from(refused), "behind a barrier over {name}");
+            // SAFETY: a Shared buffer of 4096 bytes, which no command buffer uses now.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(surface.contents().as_ptr::<u8>(), 4096).to_vec()
+            };
+            let codes = |y: u64| {
+                let row = (y * ROW).to_usize();
+                let chroma = row + CHROMA_AT.to_usize();
+                [bytes[chroma + 1], bytes[row], bytes[chroma]]
+            };
+            // `tri_frag`'s 1, 0.5 and 0.25.
+            let near = codes(0)
+                .iter()
+                .zip([255u8, 128, 64])
+                .all(|(c, w)| c.abs_diff(w) <= 1);
+            assert!(near, "{name}: the first draw's half {:?}", codes(0));
+            assert_eq!(codes(SIDE - 1), [51, 102, 204], "{name}: the other half");
+        }
+    }
+
     /// A pass renders at the sample positions its descriptor sets: of four samples, a triangle whose
     /// left edge runs down the middle of the target's column 1 covers in that column no sample of
     /// four in the pixel's left half, each of four in its right half, and some of the default
     /// ones, which the pixel's resolved colour tells. Counted nowhere. On a device that has no
-    /// programmable positions the pass renders at the default ones, counted. With a depth
-    /// attachment it renders at its own where the device's image layouts are unified, and
-    /// elsewhere at the default ones, counted.
+    /// programmable positions, as one without unified image layouts, the pass renders at the
+    /// default ones, counted. A pass with a depth attachment does the same.
     #[test]
     fn a_pass_renders_at_its_sample_positions_on_vulkan() {
         let platform = RtPlatform::new();
@@ -6940,6 +7260,185 @@ mod tests {
         assert_eq!(drawn(), [0, 255, 0, 255], "both released");
     }
 
+    /// A vertex function encodes triangle strips in an encoder that declares no indirect command
+    /// buffer, as where a residency set holds theirs: the encoder declares those its queue's process
+    /// holds, asked once, and the draw goes again, sent alone or in a run, with no refusal counted.
+    /// The commands then draw as strips, with the states the CPU gave them. Where the process holds
+    /// none, or the queue is of none, the draw is rt's gap, counted once, and encodes nothing. Where
+    /// rt makes no indirect command buffer on the device, the test prints so and stops.
+    #[test]
+    fn a_draw_encodes_into_a_buffer_its_encoder_does_not_declare_on_vulkan() {
+        use crate::core::platform::icb::LiveCommands;
+        use crate::rt_platform::icb::DECLARED_CODE;
+        use std::sync::atomic::Ordering;
+        const DRAWS: &[u8] = include_bytes!("../../../../tests/shaders/icb_vertex_draws.metallib");
+
+        /// A process that holds `held`, and how often it was asked.
+        struct Process {
+            held: Vec<RtObj<RtIcb>>,
+            asked: AtomicUsize,
+        }
+        impl LiveCommands<RtPlatform> for Process {
+            fn live_commands(&self) -> Vec<RtObj<RtIcb>> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                self.held.iter().map(Handle::clone_ref).collect()
+            }
+        }
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        if !makes_commands(&device) {
+            return;
+        }
+        let target = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: 4,
+            height: 4,
+            usage: 5,
+            ..TextureDesc::default()
+        }));
+        let target = target.expect("a render target");
+        // Every channel written, and blue alone (`MTLColorWriteMaskBlue`).
+        let every = icb_state(&device, "icb_vertex", true);
+        let blues = icb_state_writing(&device, "icb_vertex", true, 2);
+        let giving = {
+            let vertex = function(&device, DRAWS, "icb_vertex_draws");
+            let fragment = function(&device, ICB, "icb_fragment");
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+            desc.fields.colors = vec![(
+                0,
+                ColorAttachmentDesc {
+                    pixel_format: 70,
+                    ..ColorAttachmentDesc::default()
+                },
+            )];
+            let state = device.new_render_pipeline_state_full(&desc);
+            state.expect("a render state").expect("a render state")
+        };
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let corners = [
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
+        let positions = shared(&device, &floats(&corners));
+        let colours = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+        let colours = shared(&device, &floats(&colours));
+        let gap = RtRefusal::Gap.code();
+        let (red, green, magenta) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 0, 255, 255]);
+
+        for (batch, holds) in [
+            (false, Some(true)),
+            (true, Some(true)),
+            (false, Some(false)),
+            (true, Some(false)),
+            (false, None),
+        ] {
+            let what = format!("batch {batch}, the process holds the buffer: {holds:?}");
+            // Three commands with no draw yet, which would cover the target with one triangle.
+            let own = IcbDesc {
+                command_types: 1,
+                inherit_pipeline_state: false,
+                ..icb_desc(1)
+            };
+            let icb = device.new_indirect_command_buffer(&own, 3, 0);
+            let icb = icb.expect("a buffer of the draws");
+            for (index, state, offset) in [(0, &every, 0), (1, &blues, 16), (2, &every, 0)] {
+                let cmds = [
+                    IcbRenderCmd::SetRenderPipelineState {
+                        pipeline_state: Some(state),
+                    },
+                    IcbRenderCmd::SetVertexBuffer {
+                        buffer: Some(&positions),
+                        offset: 0,
+                        index: 0,
+                    },
+                    IcbRenderCmd::SetFragmentBuffer {
+                        buffer: Some(&colours),
+                        offset,
+                        index: 0,
+                    },
+                ];
+                encoded_by_cpu(&icb, index, cmds);
+            }
+            let argument = shared(&device, &icb.gpu_resource_id().to_le_bytes());
+            let process = Arc::new(Process {
+                held: Vec::from_iter((holds == Some(true)).then(|| icb.clone_ref())),
+                asked: AtomicUsize::new(0),
+            });
+            let queue = device.new_command_queue().expect("a command queue");
+            if holds.is_some() {
+                let process: Arc<dyn LiveCommands<RtPlatform>> = Arc::clone(&process) as _;
+                queue.runs_for(Arc::downgrade(&process));
+            }
+            let made = || queue.command_buffer().expect("a command buffer");
+
+            let (gaps, declared) = (counted(gap), counted(DECLARED_CODE));
+            let commands = made();
+            let encoder = commands.render_encoder(&pass(&target, 2));
+            let encoder = encoder.expect("a render encoder");
+            let set = [
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&giving),
+                },
+                RenderCmd::SetVertexBuffer {
+                    buffer: Some(&argument),
+                    offset: 0,
+                    index: 0,
+                },
+                RenderCmd::SetFragmentBuffer {
+                    buffer: Some(&colours),
+                    offset: 0,
+                    index: 0,
+                },
+            ];
+            for cmd in set {
+                assert_eq!(encoder.encode(cmd), Encoded::RECORDED);
+            }
+            let draw = Draw {
+                primitive_type: TRIANGLE,
+                vertices: Vertices::Run { start: 0, count: 3 },
+                instances: Instances::One,
+            };
+            let answer = match batch {
+                true => encoder.encode_run(&[RunCmd::Draw(draw)]),
+                false => encoder.encode(RenderCmd::Draw(draw)),
+            };
+            assert_eq!(encoder.encode(RenderCmd::EndEncoding), Encoded::RECORDED);
+            assert_eq!(commands.commit(), Ok(()));
+            commands.wait_until_completed();
+            assert_eq!(commands.status(), CommandBufferStatus::COMPLETED, "{what}");
+
+            let drew = holds == Some(true);
+            let wanted = match drew {
+                true => Encoded::RECORDED,
+                false => Encoded::REFUSED,
+            };
+            assert_eq!(answer, wanted, "{what}");
+            let counts = (counted(gap) - gaps, counted(DECLARED_CODE) - declared);
+            assert_eq!(counts, (u64::from(!drew), u64::from(drew)), "{what}");
+            let asked = process.asked.load(Ordering::SeqCst);
+            assert_eq!(asked, usize::from(holds.is_some()), "{what}");
+
+            let drawn = |at| {
+                let execute = RenderCmd::ExecuteCommandsInBuffer {
+                    indirect_command_buffer: &icb,
+                    execution_range: NsRange::new(at, 1),
+                };
+                let status = run(&made(), &pass(&target, 2), vec![execute]);
+                assert_eq!(status, CommandBufferStatus::COMPLETED, "{what}");
+                let mut texels = [0u8; 64];
+                target.read_pixels(&mut texels, 16);
+                let first = [texels[0], texels[1], texels[2], texels[3]];
+                assert!(texels.chunks(4).all(|texel| texel == first), "{texels:?}");
+                first
+            };
+            let wanted = match drew {
+                true => [green, magenta, green],
+                false => [red; 3],
+            };
+            assert_eq!([0, 1, 2].map(drawn), wanted, "{what}");
+        }
+    }
+
     /// The commands of an indirect command buffer made without `inheritPipelineState` draw each
     /// with the pipeline state the CPU set on it, in an encoder that has none set or another,
     /// which later draws keep: a command given another state draws with it in the next command
@@ -7179,6 +7678,158 @@ mod tests {
         assert!(!copy(inherits));
         assert_eq!(since(), [2, 1]);
         assert_eq!(drawn(executed(every, inherits, (0, 3))), blue);
+    }
+
+    /// A kernel gives draws their pipeline states, and an execution of them draws once the GPU has.
+    /// Where one of the states is of another attachment format than the pass, which Metal leaves
+    /// undefined for that command alone, none of the execution draws. The draw behind it in the pass
+    /// does, and the command buffer completes with no error, the execution counted. Where rt makes
+    /// no indirect command buffer on the device, the test prints so and stops.
+    #[test]
+    fn a_refused_execution_of_draws_whose_states_a_kernel_gave_is_dropped_alone_on_vulkan() {
+        use crate::core::sync::Mutex;
+        use crate::rt_platform::command::DRAWS_DROPPED;
+        const STATES: &[u8] = include_bytes!("../../../../tests/shaders/icb_draw_states.metallib");
+        /// `MTLPixelFormatRGBA16Float`.
+        const RGBA16_FLOAT: u64 = 115;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        if !makes_commands(&device) {
+            return;
+        }
+        let queue = device.new_command_queue().expect("a command queue");
+        let target = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: 4,
+            height: 4,
+            usage: 5,
+            ..TextureDesc::default()
+        }));
+        let target = target.expect("a render target");
+        let every = icb_state(&device, "icb_vertex", true);
+        let blues = icb_state_writing(&device, "icb_vertex", true, 2);
+        let of_floats = {
+            let vertex = function(&device, ICB, "icb_vertex");
+            let fragment = function(&device, ICB, "icb_fragment");
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+            desc.fields.colors = vec![(
+                0,
+                ColorAttachmentDesc {
+                    pixel_format: RGBA16_FLOAT,
+                    ..ColorAttachmentDesc::default()
+                },
+            )];
+            desc.fields.support_indirect_command_buffers = true;
+            let state = device.new_render_pipeline_state_full(&desc);
+            state.expect("a render state").expect("a render state")
+        };
+        let gives = {
+            let kernel = function(&device, STATES, "icb_set_draw_states");
+            let state = device.new_compute_pipeline_state_for_function(Some(&kernel));
+            state.expect("a compute state").expect("a compute state")
+        };
+        let scene = IcbScene::new(&device, &[[0.0, 1.0, 0.0, 1.0]]);
+        let blue = shared(&device, &words(&[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]));
+        let gap = RtRefusal::Gap.code();
+
+        for (second, drawn, texel) in [
+            (&every, true, [0, 255, 255, 255]),
+            (&of_floats, false, [255, 0, 255, 255]),
+        ] {
+            let desc = IcbDesc {
+                command_types: 1, // MTLIndirectCommandTypeDraw
+                inherit_pipeline_state: false,
+                ..icb_desc(1)
+            };
+            let icb = device.new_indirect_command_buffer(&desc, 3, 0);
+            let icb = icb.expect("a buffer of the draws");
+            for index in 0..3 {
+                let cmds = [
+                    IcbRenderCmd::SetVertexBuffer {
+                        buffer: Some(&scene.positions),
+                        offset: 0,
+                        index: 0,
+                    },
+                    IcbRenderCmd::SetFragmentBuffer {
+                        buffer: Some(&scene.colours),
+                        offset: 0,
+                        index: 0,
+                    },
+                    IcbRenderCmd::DrawPrimitives {
+                        primitive_type: TRIANGLE,
+                        vertex_start: 0,
+                        vertex_count: 3,
+                        instance_count: 1,
+                        base_instance: 0,
+                    },
+                ];
+                encoded_by_cpu(&icb, index, cmds);
+            }
+            let held = [&every, second].map(|state| state.gpu_resource_id());
+            let held = [icb.gpu_resource_id(), held[0], held[1]].map(u64::to_le_bytes);
+            let held = shared(&device, held.as_flattened());
+            let commands = queue.command_buffer().expect("a command buffer");
+            let encoder = commands.compute_encoder().expect("a compute encoder");
+            for cmd in [
+                ComputeCmd::SetComputePipelineState {
+                    state: Some(&gives),
+                },
+                ComputeCmd::SetBuffers {
+                    buffers: &[Some(&held)],
+                    offsets: &[0],
+                    range: NsRange::new(0, 1),
+                },
+                ComputeCmd::UseResources {
+                    resources: &[Some(ResourceRef::Icb(&icb))],
+                    usage: 2,
+                },
+                ComputeCmd::DispatchThreads {
+                    threads_per_grid: MtlSize::new(3, 1, 1),
+                    threads_per_threadgroup: MtlSize::new(3, 1, 1),
+                },
+                ComputeCmd::EndEncoding,
+            ] {
+                assert_eq!(encoder.encode(cmd), Encoded::RECORDED);
+            }
+            assert_eq!(commands.commit(), Ok(()));
+
+            let commands = queue.command_buffer().expect("a command buffer");
+            let learnt = Arc::new(Mutex::new(None));
+            commands.add_completed_handler(Box::new({
+                let learnt = Arc::clone(&learnt);
+                move |info| *learnt.lock() = Some((info.status, info.error.map(|e| e.code)))
+            }));
+            let before = (counted(gap), counted(DRAWS_DROPPED));
+            let cmds = vec![
+                RenderCmd::ExecuteCommandsInBuffer {
+                    indirect_command_buffer: &icb,
+                    execution_range: NsRange::new(0, 3),
+                },
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&blues),
+                },
+                RenderCmd::SetVertexBuffer {
+                    buffer: Some(&scene.positions),
+                    offset: 0,
+                    index: 0,
+                },
+                RenderCmd::SetFragmentBuffer {
+                    buffer: Some(&blue),
+                    offset: 0,
+                    index: 0,
+                },
+                RenderCmd::primitives(TRIANGLE, 0, 3),
+            ];
+            let done = CommandBufferStatus::COMPLETED;
+            assert_eq!(run(&commands, &pass(&target, 2), cmds), done);
+            assert_eq!(*learnt.lock(), Some((done, None)));
+            let dropped = u64::from(!drawn);
+            let after = (counted(gap), counted(DRAWS_DROPPED));
+            assert_eq!(after, (before.0 + dropped, before.1 + dropped));
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            assert!(texels.chunks(4).all(|at| at == texel), "{texels:?}");
+        }
     }
 
     /// The CPU's encodes of patch and indexed patch draws draw what the same draws in an encoder

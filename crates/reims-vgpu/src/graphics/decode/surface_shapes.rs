@@ -2217,7 +2217,9 @@ mod tests {
             ),
             false,
         );
-        (r.dec.surface_caches).make_images_ahead_over(Arc::clone(&r.p), Arc::default(), 128);
+        // An ask waits for its image's make however late a busy host runs the make's thread.
+        let wait = 60_000_000_000;
+        (r.dec.surface_caches).make_images_ahead_over(Arc::clone(&r.p), Arc::default(), 128, wait);
         r.dec.hold_resource_ids(0, 1);
         assert_eq!(
             r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
@@ -3886,15 +3888,191 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
         complete_staged(&r);
 
+        // Once the cache's buffer holds the pages (`!lacks`), an encoder's whole-extent copy into
+        // the buffer leaves the shape clean relative to it so the next command buffer does not
+        // write the same shape back again.
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        write(&mut r, 0x103, 21, (16, 4));
+        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x104, &[(BLOCK, 0, false)]);
+        let calls = r.p.call_log().since(mark);
+        assert!(
+            written_back(&calls).is_empty(),
+            "whole-out already synced the buffer; no duplicate write-back"
+        );
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        // The cache is still marked written, so a download copies the buffer into the pages
+        // without copying the shape back again.
+        let mark = r.p.call_log().mark();
+        let downloaded = download(&r, BLOCK);
+        let calls = r.p.call_log().since(mark);
+        assert!(
+            written_back(&calls).is_empty(),
+            "still no duplicate write-back"
+        );
+        assert_eq!(copies(&calls).len(), 1, "buffer still copied out to pages");
+        complete_staged(&r);
+        assert!(downloaded.load(Ordering::SeqCst));
+
         destroy(&mut r, 30);
         let mark = r.p.call_log().mark();
-        write(&mut r, 0x102, 21, (16, 4));
+        write(&mut r, 0x105, 21, (16, 4));
         let calls = r.p.call_log().since(mark);
         assert!(
             overlaps(&calls, &[a]).0.is_empty(),
             "no texture over the buffer"
         );
-        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
+        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
+    }
+
+    /// A storage shape stays dirty though its encoder's end copied its whole extent into the
+    /// buffer: a shader may write it again in the command buffer through an argument buffer, which
+    /// no walk sees, and the next copy into the buffer takes that write too.
+    #[test]
+    fn a_storage_shape_copied_whole_into_the_buffer_stays_dirty() {
+        let mut r = shaped();
+        let cache = cache_id(&r);
+        let a = texture_as_image(&mut r, 21, 80, (32, 8), 0x2);
+        over_buffer(&mut r, 30, (32, 8));
+        // The first write's copy and the use after it leave the buffer with the pages' bytes: one
+        // that lacks them keeps any shape dirty, a plain one too.
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        write(&mut r, 0x101, 21, (16, 4));
+        complete_staged(&r);
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert!(!r.dec.caches().lacks(BLOCK));
+
+        write(&mut r, 0x103, 21, (16, 4));
+        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x104, &[(BLOCK, 0, false)]);
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(written_back(&calls), [(a, cache, 0)]);
+        r.p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// A rig whose cache's buffer holds its pages and has a texture over it, with a shape over
+    /// texture 21, which a command buffer's encoder copies whole into the buffer as it writes it.
+    fn shaped_in_buffer() -> Rig {
+        let mut r = shaped_staged();
+        texture_image(&mut r, 21, 80, (32, 8));
+        over_buffer(&mut r, 30, (32, 8));
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        write(&mut r, 0x101, 21, (16, 4));
+        complete_staged(&r);
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        assert!(!r.dec.caches().lacks(BLOCK));
+        r
+    }
+
+    /// A command buffer of a second queue writes the shape of [`shaped_in_buffer`] behind a copy
+    /// of the cache that waits for one of a first queue, whose finish has the copy made: before
+    /// the writer finishes, or, where `writer_first`, after. The copy is a fill for the writer's
+    /// use, of a newer generation, or the download `before` asks once the first command buffer
+    /// has begun. The bytes a staged download then copies out of the cache, each by (offset,
+    /// length).
+    fn written_behind_a_copy(
+        writer_first: bool,
+        generation: u64,
+        before: impl FnOnce(&Rig),
+    ) -> Vec<(u64, u64)> {
+        let r = shaped_in_buffer();
+        let cache = cache_id(&r);
+        let queue = r.device.new_command_queue().unwrap();
+        let other = r.device.new_command_queue().unwrap();
+        let writes = |generation| {
+            [RgfxOpSurfaceUse {
+                flags: RGFX_SURFACE_USE_WRITES,
+                ..reading(BLOCK, generation)[0]
+            }]
+        };
+        let caches = &r.dec.surface_caches;
+        let first = queue.command_buffer().unwrap();
+        let (_, first_uses) = caches
+            .before(&r.device, &first, &writes(0), &NO_REACH)
+            .unwrap();
+        before(&r);
+        let writer = other.command_buffer().unwrap();
+        let (waits, writer_uses) = caches
+            .before(&r.device, &writer, &writes(generation), &NO_REACH)
+            .unwrap();
+        assert!(waits, "the writer's work follows the copy on the GPU");
+        let mut writer_uses = writer_uses.unwrap();
+        let shape = {
+            let entry = r.dec.entry(21).unwrap();
+            entry.shape.as_ref().unwrap().reference.clone_ref()
+        };
+        let written = [(BLOCK, shape.clone_ref())];
+        let (failure, in_buffer) = caches.reconcile_shapes(&writer, &written, &[]);
+        assert_eq!(failure, surface_cache::Failure::None);
+        assert_eq!(in_buffer, [(BLOCK, shape.id())]);
+        writer_uses.saw_shapes_written(written);
+        writer_uses.saw_shapes_in_buffer(in_buffer);
+
+        let mut finishes = [(1, first, first_uses.unwrap()), (2, writer, writer_uses)];
+        if writer_first {
+            finishes.reverse();
+        }
+        for (queue, cb, uses) in finishes {
+            caches
+                .finish(&r.device, queue, &cb, uses, || cb.commit())
+                .unwrap();
+            if !writer_first {
+                complete_staged(&r);
+            }
+        }
+        complete_staged(&r);
+
+        let (back, out) = staged_download(&r, cache, 0x33);
+        assert!(back.is_empty(), "the buffer has the shape's write already");
+        let copied = out.iter().map(|&(_, from, _, length)| (from, length));
+        copied.collect()
+    }
+
+    /// A shape's write that its encoder's end copied into the cache's buffer goes out with the
+    /// next download, though a fill or a download asked before its command buffer was made during
+    /// its walk, or after its finish, and emptied the record of what the buffer holds past the
+    /// pages.
+    #[test]
+    fn a_copy_asked_before_a_writer_leaves_its_write_for_the_next_download() {
+        let shape = [(0, 1024)];
+        let download = |r: &Rig| {
+            let done = download(r, BLOCK);
+            assert!(!done.load(Ordering::SeqCst), "it waits for the first");
+        };
+        for writer_first in [false, true] {
+            let fill = written_behind_a_copy(writer_first, 1, |_| ());
+            assert_eq!(fill, shape, "a fill, the writer first: {writer_first}");
+            let out = written_behind_a_copy(writer_first, 0, download);
+            assert_eq!(out, shape, "a download, the writer first: {writer_first}");
+        }
+    }
+
+    /// A download copies such a write out once: the next one finds nothing to copy.
+    #[test]
+    fn a_shapes_write_in_the_buffer_goes_out_once() {
+        let mut r = shaped_in_buffer();
+        let cache = cache_id(&r);
+        staged_download(&r, cache, 0x22);
+        write(&mut r, 0x103, 21, (16, 4));
+        complete_staged(&r);
+        let (back, out) = staged_download(&r, cache, 0x33);
+        assert!(back.is_empty());
+        let copied: Vec<_> = (out.iter()).map(|c| (c.1, c.3)).collect();
+        assert_eq!(copied, [(0, 1024)], "the shape's bytes alone");
+        assert_eq!(staged_download(&r, cache, 0x44), (vec![], vec![]));
     }
 
     /// While a texture over the cache's buffer itself lives, a command buffer that uses the cache

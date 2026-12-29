@@ -3,15 +3,18 @@
 # nothing the kext itself is built from belongs here.
 #
 # A test that reads the kext's sources finds them at RGFX_KEXT_SRC as it runs.
+#
+# A division by 0 ends a test, as it ends an x86-64 guest: an arm64 Mac answers 0 to one.
 
 WIRE = ../../crates/reims-vgpu-graphics/include
 TEST_CXX = xcrun clang++ -std=c++17 -Wall -Wextra -Werror '-DRGFX_KEXT_SRC="$(CURDIR)/src"' \
+	-fsanitize=integer-divide-by-zero -fsanitize-trap=integer-divide-by-zero \
 	$(TEST_FLAGS) -Isrc -I$(WIRE)
 TEST_DEPS = $(HEADERS) $(wildcard tests/*.hpp) $(WIRE)/reims_graphics_wire.h Makefile tests.mk
 
 NATIVE_TESTS = $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(wildcard tests/*_test.cpp))
 # The tests whose rules the arm64e kext builds otherwise, a second time as it builds them: its
-# 16 KiB pages and no write-combined part, the pointer with no pan, the host's name whole, no video
+# 16 KiB pages and no write-combined part, the pointer's transport and scroll slot, the host's name whole, no video
 # published, VT_STATUS among the waited answers.
 ARM64_TESTS = $(patsubst %,$(BUILD)/tests/%_arm64_test,surface_hold control_ring pointer_motion \
 	device_name features block_zero video_codecs lifecycle_answers)

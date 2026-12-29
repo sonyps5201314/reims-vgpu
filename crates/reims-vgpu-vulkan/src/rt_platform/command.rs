@@ -111,7 +111,8 @@
 //!   is an error, and its error, then, that one. One its caller failed for a blit or compute
 //!   command answered as dropped (`super::blit`, [`Stop::answer`]), or for a command it added for
 //!   itself that rt refused (`CommandBuffer::fail_internal`), ends so with `Internal` (1), and so
-//!   does one with an execution of dispatches rt refused as it recorded it at the commit
+//!   does one with an execution of an indirect command buffer's dispatches rt refused as it
+//!   recorded it at the commit
 //!   (`super::icb`), where its refusal at the call would have been answered as dropped. The first
 //!   set is the one it ends with.
 //! - **Encoders**: blit encoders ([`super::blit`]), compute encoders ([`super::compute`]), of
@@ -225,6 +226,7 @@ use super::blit::{RtBlitEncoder, Stop};
 use super::compute::RtComputeEncoder;
 use super::device::RtDevice;
 use super::diag::{Use, Uses};
+use super::icb::ProcessCommands;
 use super::owed_merges::OwedMerges;
 use super::render::RtRenderEncoder;
 use super::texture::{RtTexture, refused_metal};
@@ -274,6 +276,12 @@ const IN_FLIGHT_NAMED: usize = 8;
 /// its submission out of memory or its commit refused (the module's docs, "The signals of one
 /// ended out of memory" and "Ended at its commit").
 const SIGNALS_UNRUN: &str = "rt-signals-of-unrun";
+
+/// The degradation code of an execution of an indirect command buffer's draws that rt refused as it
+/// recorded it behind the command buffer's commit, once the GPU had given the draws their pipeline
+/// states (`super::icb`): none of them drew, and the command buffer completed without them. The
+/// refusal is counted under its kind too, as at a call.
+pub(super) const DRAWS_DROPPED: &str = "rt-draw-execution-dropped";
 
 /// `MTLCommandBufferErrorOutOfMemory`.
 const ERROR_OUT_OF_MEMORY: i64 = 8;
@@ -1029,11 +1037,13 @@ impl crate::recorder::RecCommandBuffer for RtObj<RtCommandBuffer> {
 }
 
 impl RtCommandBuffer {
-    /// The command buffer over rt's `made`, of `queue` and `device`.
+    /// The command buffer over rt's `made`, of `queue` and `device`, for the guest process that
+    /// holds the indirect command buffers `process` names.
     pub fn new(
         made: rt::CommandBuffer,
         queue: rt::CommandQueue,
         device: RtObj<RtDevice>,
+        process: ProcessCommands,
     ) -> RtCommandBuffer {
         let rt_device = queue.device().clone();
         let resets = device.loss().flights().resets();
@@ -1053,7 +1063,7 @@ impl RtCommandBuffer {
             device,
             held: Mutex::new(Held::default()),
             open: Arc::default(),
-            kept: Kept::default(),
+            kept: Kept::of(process),
             failure,
             escapes: OnceLock::new(),
             handed: Arc::default(),
@@ -1149,8 +1159,9 @@ impl RtCommandBuffer {
     fn next_part(&self) -> Option<RtObj<RtCommandBuffer>> {
         match self.queue.command_buffer() {
             Ok(made) => {
-                let mut part =
-                    RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
+                let (queue, device) = (self.queue.clone(), self.device.clone_ref());
+                let process = self.kept.process().clone();
+                let mut part = RtCommandBuffer::new(made, queue, device, process);
                 part.resets = self.resets;
                 part.parts = Arc::clone(&self.parts);
                 if let Some(escapes) = self.escapes.get() {
@@ -1178,8 +1189,9 @@ impl RtCommandBuffer {
 /// (`super::diag`), which its commit counts, the tiled textures it used whose bytes its commit
 /// takes (`super::tiled`), whether its caller failed it for a deferred buffer's memory
 /// ([`Failed`]), the copies of host pages it used, which its commit and completion sync
-/// (`super::copied`), and its encoders' names, which its commit takes for its device's
-/// list of command buffers in flight (`super::fault`'s `Encoded`).
+/// (`super::copied`), its encoders' names, which its commit takes for its device's
+/// list of command buffers in flight (`super::fault`'s `Encoded`), and the indirect command
+/// buffers of its guest process (`super::icb`).
 #[derive(Clone, Default)]
 pub struct Kept(
     Arc<Mutex<KeptObjects>>,
@@ -1188,6 +1200,7 @@ pub struct Kept(
     Failed,
     super::copied::Used,
     super::fault::Encoded,
+    ProcessCommands,
 );
 
 /// The objects a command buffer keeps ([`Kept`]), by their identity, on the fixed hasher.
@@ -1235,6 +1248,24 @@ impl Failed {
 }
 
 impl Kept {
+    /// Of a command buffer that kept nothing yet, for the guest process of `process`.
+    fn of(process: ProcessCommands) -> Kept {
+        Kept(
+            Arc::default(),
+            Uses::default(),
+            Takes::default(),
+            Failed::default(),
+            super::copied::Used::default(),
+            super::fault::Encoded::default(),
+            process,
+        )
+    }
+
+    /// The indirect command buffers of its guest process (`super::icb`).
+    pub(super) fn process(&self) -> &ProcessCommands {
+        &self.6
+    }
+
     /// Its uses of textures over an imported block (`super::diag`).
     pub fn uses(&self) -> &Uses {
         &self.1
@@ -1404,17 +1435,32 @@ fn refused_error(code: i64) -> NsErrorText {
     }
 }
 
-/// Reports `errors`, why rt refused executions of dispatches it recorded at the commit
-/// (`super::icb`), and fails the command buffer with `Internal` (1), by `failed`, where it would
-/// have failed for one refused at its call ([`Stop::answer`]). Run before core's handlers, so the
-/// guest learns of the error with the completion.
-fn refused_at_commit(errors: Vec<rt::Error>, failed: &Failed) {
-    for error in errors {
+/// Reports `refused`, the executions of indirect command buffers rt refused as it recorded them
+/// behind their calls (`super::icb`), each the command types of its buffer and why, and answers each
+/// as the same refusal at its call is answered. One of dispatches fails the command buffer with
+/// `Internal` (1), by `failed`, where its refusal is answered as dropped ([`Stop::answer`]). One of
+/// draws is dropped alone, as any draw rt refuses, and counted ([`DRAWS_DROPPED`]). Run before core's
+/// handlers, so the guest learns of the error with the completion.
+fn refused_executions(
+    refused: impl IntoIterator<Item = (rt::IndirectCommandType, rt::Error)>,
+    failed: &Failed,
+) {
+    for (types, error) in refused {
         let stop = Stop::Rt(error);
-        if stop.answer().dropped() {
-            failed.fail(ERROR_INTERNAL);
+        if super::icb::of_dispatches(types) {
+            if stop.answer().dropped() {
+                failed.fail(ERROR_INTERNAL);
+            }
+            super::blit::report("executeCommandsInBuffer: at the commit", stop);
+        } else {
+            crate::counted_warn!(
+                DRAWS_DROPPED,
+                "an execution of an indirect command buffer's draws was refused once the GPU had \
+                 given them their pipeline states: none of them drew, and the rest of the command \
+                 buffer ran"
+            );
+            super::blit::report("executeCommandsInBuffer: behind the commit", stop);
         }
-        super::blit::report("executeCommandsInBuffer: at the commit", stop);
     }
 }
 
@@ -1595,7 +1641,8 @@ impl RtObj<RtCommandBuffer> {
                     #[cfg(test)]
                     let error = error.or(unrun.then_some(rt::CommandBufferError::OutOfMemory));
                     failure.completed(error);
-                    refused_at_commit(made.take_refused_executions(), &failed);
+                    let refused = made.take_refused_executions().into_iter();
+                    refused_executions(refused.map(|r| (r.command_types, r.error)), &failed);
                     let signals = std::mem::take(&mut left.left.lock().signals);
                     if error == Some(rt::CommandBufferError::OutOfMemory) {
                         signal_unrun(
@@ -1707,7 +1754,7 @@ impl RtObj<RtCommandBuffer> {
                     Arc::clone(self.device.owed_merges()),
                 ))?;
                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
-                super::copied::copy_in(&copies);
+                super::copied::copy_in(&copies).map_err(|no_base| no_base.error())?;
                 if let Err(NilCause::Memory) = self.kept.takes().take(&self.device) {
                     self.kept.3.fail(ERROR_OUT_OF_MEMORY);
                 }
@@ -1848,7 +1895,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     }
 
     /// Run first of the scheduled handlers, on rt's completion thread once the command buffer is
-    /// scheduled: rt fixes its place in its queue's order at the commit.
+    /// scheduled: rt fixes its place in its queue's order at the commit. Not rt's submitted
+    /// handler, which runs later where the queue has no room: the guest's records may not wait for
+    /// that (reims-vgpu's `graphics::decode::cmdbuf`, "At the platform's scheduling").
     fn add_submission_handler(&self, block: ScheduledHandler) {
         let handler = scheduled(block);
         self.hold("addSubmissionHandler", |h| &mut h.submission, handler);
@@ -2293,6 +2342,41 @@ mod tests {
             rt::CommandBufferStatus::Error,
         ];
         assert_eq!(statuses.map(|s| status(s).0), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// An execution rt refused behind its call is answered by what it executes. Dispatches fail the
+    /// command buffer with `Internal` (1), but where the refusal is Metal's own. Draws, mesh draws
+    /// among them, leave it completing whatever refused them, and are counted as dropped. Each
+    /// refusal is counted under its kind.
+    #[test]
+    fn a_refused_execution_of_draws_fails_no_command_buffer_and_one_of_dispatches_does() {
+        use crate::rt_platform::unbuilt::RtRefusal;
+        use rt::IndirectCommandType as Of;
+        let gap = || {
+            let kind = rt::IndirectCommandsKind::DrawInput;
+            rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { kind })
+        };
+        let metal = || rt::Error::Refused(rt::Refusal::NoPipeline);
+        let (gaps, metals) = (RtRefusal::Gap.code(), RtRefusal::Refused.code());
+        for (types, error, kind, code, dropped) in [
+            (Of::DRAW, gap(), gaps, None, 1),
+            (Of::DRAW_INDEXED, metal(), metals, None, 1),
+            (Of::DRAW | Of::DRAW_INDEXED, gap(), gaps, None, 1),
+            (Of::DRAW_INDEXED_PATCHES, gap(), gaps, None, 1),
+            (Of::DRAW_MESH_THREADGROUPS, gap(), gaps, None, 1),
+            (Of::DRAW_MESH_THREADS, gap(), gaps, None, 1),
+            (Of::CONCURRENT_DISPATCH, gap(), gaps, Some(1), 0),
+            (Of::CONCURRENT_DISPATCH_THREADS, gap(), gaps, Some(1), 0),
+            (Of::CONCURRENT_DISPATCH, metal(), metals, None, 0),
+        ] {
+            let what = format!("{types:?}: {error:?}");
+            let failed = Failed::default();
+            let before = (counted(kind), counted(DRAWS_DROPPED));
+            refused_executions([(types, error)], &failed);
+            assert_eq!(failed.code(), code, "{what}");
+            let after = (counted(kind), counted(DRAWS_DROPPED));
+            assert_eq!(after, (before.0 + 1, before.1 + dropped), "{what}");
+        }
     }
 
     /// A lost device writes one line, at the first of its command buffers that fails with it lost,

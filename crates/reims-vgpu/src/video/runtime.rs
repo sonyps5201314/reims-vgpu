@@ -57,6 +57,15 @@ impl<P: Platform> Runtime for PlatformRuntime<P> {
         Ok(())
     }
 
+    /// Not one of the platform's, which ends the process where none starts.
+    fn spawn_optional(
+        &self,
+        name: &'static str,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<()> {
+        crate::singleton::spawn_off_wake_path(name, body).map(drop)
+    }
+
     fn now(&self) -> MonoTime {
         MonoTime::from_nanos(self.0.clock().now_mono().as_nanos())
     }

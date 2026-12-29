@@ -48,6 +48,7 @@
 #ifndef RGFX_REGION_HPP_
 #define RGFX_REGION_HPP_
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -55,6 +56,19 @@
 #include <vector>
 
 #include "reims_graphics_wire.h"
+
+/// The memory a range of bytes is (rgfxPagesIdentity): a part for each VM region the bytes span, in
+/// order. The first lies here, as most ranges have one part, which then allocates nothing.
+struct RgfxPagesIdentity {
+	using Part = std::array<uint64_t, 3>; // object, offset, byte count
+	Part first = {};
+	std::vector<Part> rest;
+
+	bool operator==(const RgfxPagesIdentity &other) const
+	{
+		return first == other.first && rest == other.rest;
+	}
+};
 
 class RgfxRegion {
 public:
@@ -65,8 +79,8 @@ public:
 	/// (acquirePages, RGFX_FEATURE_IMPORT_ADDRESSES), which a joined block shares; 0 where it
 	/// gave none, where it answered the block before its view had one
 	/// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER), and for every other block. `cannotWire`, where `ok`
-	/// is false: a pages block refused as the guest has too little memory left to wire
-	/// (PagesBlockFn).
+	/// is false: a pages block refused as the guest has too little memory left to wire, or the
+	/// host too little for its copy (PagesBlockFn).
 	struct Block {
 		uint64_t offset;
 		volatile uint8_t *ptr;
@@ -211,18 +225,6 @@ public:
 	                                      uint64_t *serial, bool *fresh, bool *cached);
 	void setSurfacePagesSource(SurfacePagesFn acquire, uint64_t alignment, void *context);
 
-	/// Where a process's first asks for a surface go instead, where set: as SurfacePagesFn, called
-	/// with its context, but it first looks for the surface's resident pages and hands the kext
-	/// the few it may defer the surface with (RgfxDeferCarry.hpp). The look takes about 0.2 ms
-	/// for each 4 MiB of the surface it goes through, and only the making of a block uses it.
-	/// `*looked` says whether it was made, whole, for the ask the kext answered.
-	typedef PagesAnswer (*SurfacePagesLookFn)(void *context, const void *base, uint64_t length,
-	                                          uint64_t size, uint32_t surfaceId, bool cacheable,
-	                                          const RgfxSurfacePagesLayout *layout,
-	                                          uint64_t *offset, uint64_t *serial, bool *fresh,
-	                                          bool *cached, bool *looked);
-	void setSurfacePagesLookSource(SurfacePagesLookFn look);
-
 	/// Where the kext learns of command buffers' writes of surfaces' shared blocks, so a CPU lock
 	/// of a surface waits for them as Metal's does (the kext's RgfxSurfaceLocks.hpp): `note` names
 	/// queue `queue`'s buffer at `seqno` and the `count` blocks it writes, two words each at
@@ -264,13 +266,10 @@ public:
 	/// The shared block in place of `size` bytes for the surface `surfaceId` of `length` bytes
 	/// at `base`, laid out as `layout` says, the one every process that holds the surface gets,
 	/// asked cached where `cacheable` (SurfacePagesFn); `*answer` says how the ask ended, and
-	/// `block.ok` is true only where it is kPagesGiven. Asked with a look at the surface's
-	/// resident pages where `*look` (SurfacePagesLookFn), which then says whether the kext gave
-	/// the block for an ask that had one, whole.
+	/// `block.ok` is true only where it is kPagesGiven.
 	SurfaceBlock acquireSurfacePages(const void *base, uint64_t length, uint64_t size,
 	                                 uint32_t surfaceId, bool cacheable,
-	                                 const RgfxSurfacePagesLayout *layout, PagesAnswer *answer,
-	                                 bool *look);
+	                                 const RgfxSurfacePagesLayout *layout, PagesAnswer *answer);
 
 	/// How a pages block's memory is (PagesBlockFn's `how`, the kext's kRgfxPagesWritable,
 	/// kRgfxPagesUnchanging, kRgfxPagesCopyOnWrite, kRgfxPagesSoleHolder and kRgfxPagesWhyShift):
@@ -293,7 +292,8 @@ public:
 	/// first of them, the memory as `how` says (kPagesWritable): its region offset and size, and
 	/// the GPU address the device gave the view of its pages in `*gpuAddress`, 0 where none
 	/// (RGFX_FEATURE_IMPORT_ADDRESSES); or false where it gives none, with kPagesCannotWire in
-	/// `*size` where the guest has too little memory left to wire (RgfxWireRoom.hpp). Its blocks
+	/// `*size` where the guest has too little memory left to wire (RgfxWireRoom.hpp), or the host
+	/// too little for its copy of read-only memory (RGFX_STATUS_NO_MEMORY). Its blocks
 	/// go back through the block source's release (release()). Called with `context`, from any thread.
 	static const uint64_t kPagesCannotWire = UINT64_MAX;
 	typedef bool (*PagesBlockFn)(void *context, const void *address, uint64_t length,
@@ -431,7 +431,6 @@ private:
 	ReleaseFn m_surfaceRelease = nullptr;
 	void *m_surfaceContext = nullptr;
 	SurfacePagesFn m_pagesAcquire = nullptr; // the surface pages source, where set (the kext)
-	SurfacePagesLookFn m_pagesLook = nullptr; // the one that looks at the pages, where set
 	uint64_t m_pagesAlignment = 0;
 	void *m_pagesContext = nullptr;
 	PagesBlockFn m_pagesBlock = nullptr; // the pages block source, where set (the kext)
@@ -462,10 +461,11 @@ private:
 		uint32_t joinable; // the times given whose leavePages has not come
 		uint32_t held;     // the times given whose release has not come
 		// The memory the bytes were when the block was given (rgfxPagesIdentity).
-		std::vector<uint64_t> identity;
+		RgfxPagesIdentity identity;
 		// The GPU address the device gave the block's view (Block::gpuAddress).
 		uint64_t gpuAddress;
 	};
+	Block tryJoinPages(const PagesRange &range);
 	std::map<PagesRange, uint64_t> m_joinablePages;
 	std::map<uint64_t, JoinedPages> m_joinedPages;
 	uint64_t m_rejoinsRefused = 0; // pagesRejoinsRefused(), under m_pagesLock
@@ -484,6 +484,6 @@ private:
 /// live object of the kernel's has), the offset in that object of the first of the bytes the
 /// region holds, and how many of them it holds. False where a byte is not mapped, a region has
 /// no object yet, or the kernel answers no `object_id_full`.
-bool rgfxPagesIdentity(const void *address, uint64_t length, std::vector<uint64_t> *identity);
+bool rgfxPagesIdentity(const void *address, uint64_t length, RgfxPagesIdentity *identity);
 
 #endif // RGFX_REGION_HPP_

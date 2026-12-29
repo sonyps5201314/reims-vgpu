@@ -104,28 +104,16 @@ void RgfxRegion::setSurfacePagesSource(SurfacePagesFn acquire, uint64_t alignmen
 	m_pagesContext = context;
 }
 
-void RgfxRegion::setSurfacePagesLookSource(SurfacePagesLookFn look)
-{
-	std::lock_guard<std::mutex> guard(m_lock);
-	m_pagesLook = look;
-}
-
 RgfxRegion::SurfaceBlock RgfxRegion::acquireSurfacePages(const void *base, uint64_t length,
                                                          uint64_t size, uint32_t surfaceId,
                                                          bool cacheable,
                                                          const RgfxSurfacePagesLayout *layout,
-                                                         PagesAnswer *answer, bool *look)
+                                                         PagesAnswer *answer)
 {
 	SurfaceBlock out = {};
 	uint64_t offset = 0, serial = 0;
 	bool fresh = false, cached = false;
-	const bool looks = *look && m_pagesLook != nullptr;
-	*look = false;
-	bool looked = false;
 	auto ask = [&] {
-		if (looks)
-			return m_pagesLook(m_pagesContext, base, length, size, surfaceId, cacheable, layout,
-			                   &offset, &serial, &fresh, &cached, &looked);
 		return m_pagesAcquire(m_pagesContext, base, length, size, surfaceId, cacheable, layout,
 		                      &offset, &serial, &fresh, &cached);
 	};
@@ -141,7 +129,6 @@ RgfxRegion::SurfaceBlock RgfxRegion::acquireSurfacePages(const void *base, uint6
 		*answer = kPagesRefused;
 		return out;
 	}
-	*look = looked;
 	out.block = {offset, m_base + offset, size, true, 0, false};
 	out.serial = serial;
 	out.fresh = fresh;
@@ -218,9 +205,10 @@ RgfxRegion::Block RgfxRegion::acquireChunkedPages(uint64_t length)
 	return out;
 }
 
-bool rgfxPagesIdentity(const void *address, uint64_t length, std::vector<uint64_t> *identity)
+bool rgfxPagesIdentity(const void *address, uint64_t length, RgfxPagesIdentity *identity)
 {
-	identity->clear();
+	identity->first = {};
+	identity->rest.clear();
 	mach_vm_address_t at = reinterpret_cast<uintptr_t>(address);
 	const mach_vm_address_t end = at + length;
 	if (length == 0 || end < at)
@@ -244,14 +232,71 @@ bool rgfxPagesIdentity(const void *address, uint64_t length, std::vector<uint64_
 		}
 		if (count < VM_REGION_SUBMAP_INFO_V2_COUNT_64 || info.object_id_full == 0)
 			return false;
-		const mach_vm_address_t stop = base + size < end ? base + size : end;
-		identity->push_back(info.object_id_full);
-		identity->push_back(info.offset + (at - base));
-		identity->push_back(stop - at);
+		if (size <= at - base)
+			return false;
+		const mach_vm_address_t stop = size < end - base ? base + size : end;
+		const RgfxPagesIdentity::Part part = {
+		    info.object_id_full, info.offset + (at - base), stop - at};
+		if (identity->first[0] == 0)
+			identity->first = part;
+		else
+			identity->rest.push_back(part);
 		at = stop;
 		depth = 0;
 	}
 	return true;
+}
+
+// The joinable block over `range`, given once more; `ok` false where there is none, or where the
+// bytes hold other memory now, whose block is then joinable no longer. The kernel is asked what
+// memory the bytes are only where a block may be joined: bytes with none are looked at once, by
+// acquirePages, when their pages are wired.
+RgfxRegion::Block RgfxRegion::tryJoinPages(const PagesRange &range)
+{
+	std::unique_lock<std::mutex> guard(m_pagesLock);
+	auto it = m_joinablePages.find(range);
+	if (it == m_joinablePages.end())
+		return {};
+	guard.unlock();
+
+	// Asked with no lock held. Another thread may let the block go meanwhile, and another make one
+	// over the same bytes, even at the same offset: the block that is there afterwards is the one
+	// compared, by the memory it was given for, whichever it is.
+	const auto *address = reinterpret_cast<const void *>(range.address);
+	RgfxPagesIdentity now;
+	const bool known = rgfxPagesIdentity(address, range.length, &now);
+	guard.lock();
+	it = m_joinablePages.find(range);
+	if (it == m_joinablePages.end())
+		return {};
+	JoinedPages &joined = m_joinedPages.at(it->second);
+	if (known && now == joined.identity) {
+		joined.joinable++;
+		joined.held++;
+		Block out = {};
+		out.offset = it->second;
+		out.size = joined.size;
+		out.ok = true;
+		out.gpuAddress = joined.gpuAddress;
+		return out;
+	}
+	// Other memory at the bytes now: the block is joinable no longer, and stays held by the
+	// objects over it until their releases.
+	static char site;
+	if (rgfxLogFirst(&site))
+		os_log_info(rgfxLog(),
+		            "RGFX: a no-copy buffer over %llu bytes takes a pages block of its own: "
+		            "a live one over the same address and length lies over the memory the "
+		            "process mapped there before",
+		            (unsigned long long)range.length);
+	os_log_debug(rgfxLog(),
+	             "RGFX: no join of the pages block at 0x%llx for %llu bytes at %p: the "
+	             "memory there is other memory now",
+	             (unsigned long long)it->second, (unsigned long long)range.length, address);
+	joined.joinable = 0;
+	m_joinablePages.erase(it);
+	m_rejoinsRefused++;
+	return {};
 }
 
 RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length, bool writable,
@@ -262,38 +307,9 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 		return out; // ok == false
 	const PagesRange range = {reinterpret_cast<uintptr_t>(address), length, writable, join};
 	if (join != kPagesOwn) {
-		std::vector<uint64_t> now;
-		const bool known = rgfxPagesIdentity(address, length, &now);
-		std::lock_guard<std::mutex> guard(m_pagesLock);
-		auto it = m_joinablePages.find(range);
-		if (it != m_joinablePages.end()) {
-			JoinedPages &joined = m_joinedPages.at(it->second);
-			if (known && now == joined.identity) {
-				joined.joinable++;
-				joined.held++;
-				out.offset = it->second;
-				out.size = joined.size;
-				out.ok = true;
-				out.gpuAddress = joined.gpuAddress;
-				return out;
-			}
-			// Other memory at the bytes now: the block is joinable no longer, and stays held
-			// by the objects over it until their releases.
-			static char site;
-			if (rgfxLogFirst(&site))
-				os_log_info(rgfxLog(),
-				            "RGFX: a no-copy buffer over %llu bytes takes a pages block of its own: "
-				            "a live one over the same address and length lies over the memory the "
-				            "process mapped there before",
-				            (unsigned long long)length);
-			os_log_debug(rgfxLog(),
-			             "RGFX: no join of the pages block at 0x%llx for %llu bytes at %p: the "
-			             "memory there is other memory now",
-			             (unsigned long long)it->second, (unsigned long long)length, address);
-			joined.joinable = 0;
-			m_joinablePages.erase(it);
-			m_rejoinsRefused++;
-		}
+		out = tryJoinPages(range);
+		if (out.ok)
+			return out;
 	}
 	uint64_t offset = 0, size = 0, gpuAddress = 0;
 	const uint32_t how = writable ? kPagesWritable : 0;
@@ -313,7 +329,8 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 			                     &gpuAddress);
 			why = RGFX_PAGES_WHY_REFUSED;
 		}
-		if (!given) {
+		// No memory for the block under one name is none under the other.
+		if (!given && size != kPagesCannotWire) {
 			const uint32_t readOnly = how | (why << kPagesWhyShift);
 			given = m_pagesBlock(m_pagesBlockContext, address, length, readOnly, &offset, &size,
 			                     &gpuAddress);
@@ -333,12 +350,12 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 	// Joinable where the memory can be told, as it is now its pages are wired; a block the kext
 	// gave for the same bytes on another thread meanwhile stays the one joined, and this one is
 	// its own.
-	std::vector<uint64_t> identity;
+	RgfxPagesIdentity identity;
 	if (join != kPagesOwn && rgfxPagesIdentity(address, length, &identity)) {
 		std::lock_guard<std::mutex> guard(m_pagesLock);
 		if (m_joinablePages.emplace(range, offset).second)
-			m_joinedPages[offset] =
-			    JoinedPages{range, size, 1, 1, std::move(identity), gpuAddress};
+			m_joinedPages.emplace(
+			    offset, JoinedPages{range, size, 1, 1, std::move(identity), gpuAddress});
 	}
 	out.offset = offset;
 	out.size = size;

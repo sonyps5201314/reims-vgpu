@@ -27,13 +27,14 @@ use super::super::video_choice::tested_gpu::{Arm, check_rt};
 use super::super::vt::VtBackend;
 use super::{
     CardBytes, RAM_BYTES, Rig, Run, Stream, Verdict, dropped_until_the_key_frame,
-    failed_decodes_said_once_a_kind, host_of, run, seeds,
+    failed_decodes_said_once_a_kind, host_of, run, run_suspended, seeds,
 };
 use crate::platform::ApiPlatform as _;
 
-/// A rig on the rt platform's device and `arm`, and what it keeps alive; the test fails where
-/// the rt device's GPU runs no `arm`, as [`check_rt`] says.
-fn rig(arm: Arm) -> (Rig, Box<dyn Any>) {
+/// A rig of `codec` on the rt platform's device and `arm`, and what it keeps alive; the test fails
+/// where the rt device's GPU runs no `arm`, as [`check_rt`] says. `None` for AV1 where its GPU
+/// decodes none.
+fn rig(arm: Arm, codec: Codec) -> Option<(Rig, Box<dyn Any>)> {
     let platform = crate::rt_test_end::platform();
     let device = platform.system_default_device().expect("an rt device");
     check_rt(&device, arm);
@@ -51,6 +52,9 @@ fn rig(arm: Arm) -> (Rig, Box<dyn Any>) {
         video.guest_decodes(),
         "{arm:?} lands VideoToolbox's pictures"
     );
+    if codec == Codec::Av1 && video.guest_av1().is_none() {
+        return None;
+    }
     let page = platform.vm().page_size().max(4096);
     let region = Arc::new(Region::new(0x10_0000).expect("a region"));
     let mut dec = GraphicsDecoder::<RtPlatform>::new(Arc::clone(&platform), region);
@@ -65,19 +69,20 @@ fn rig(arm: Arm) -> (Rig, Box<dyn Any>) {
         device.clone_ref(),
         Arc::clone(&runtime),
     );
-    let host = host_of(Codec::Vp9, Arc::new(backend), Arc::clone(&runtime));
+    let host = host_of(codec, Arc::new(backend), Arc::clone(&runtime));
     let name = &device.facts().name;
     let rig = Rig {
         host,
         runtime,
         idle: Box::new(|_| {}),
+        quiet: None,
         bytes: Box::new(CardBytes(Rc::clone(&ram))),
         ram: RAM,
         page,
         luma_at: 0,
         leg: format!("{arm:?} on {name}, the rt platform, real time"),
     };
-    (rig, Box::new((dec, ram, device, platform)))
+    Some((rig, Box::new((dec, ram, device, platform))))
 }
 
 /// Plays the stream on `arm` under `schedule` for `frames` frames.
@@ -99,7 +104,7 @@ fn played_of(
     schedule: Schedule,
 ) -> Run {
     crate::entry::run(|| {
-        let (mut rig, keep) = rig(arm);
+        let (mut rig, keep) = rig(arm, stream.codec).expect("an arm that decodes the stream");
         rig.luma_at = luma_at;
         let played = run(&rig, stream, frames, schedule);
         drop(rig);
@@ -125,6 +130,45 @@ fn every_picture_lands_as_the_stream_has_it(arm: Arm) {
         "a hardware write for each picture: {}",
         played.report()
     );
+}
+
+/// A session whose VM is suspended in the middle of a frame, three times over, goes on on `arm`
+/// with every picture the stream's: after the first, between key frames and, of AV1's stream, at
+/// one. AV1's is played where the GPU decodes it.
+fn a_suspended_session_goes_on_with_every_picture_the_streams(arm: Arm) {
+    let streams = [
+        Stream::h264_high(),
+        Stream::vp9_profile_0(),
+        Stream::av1_main(),
+    ];
+    for stream in streams {
+        crate::entry::run(|| match rig(arm, stream.codec) {
+            Some((rig, _keep)) => run_suspended(&rig, &stream, &[1, 9, 16]),
+            None => {
+                assert_eq!(
+                    stream.codec,
+                    Codec::Av1,
+                    "{arm:?} decodes no {}",
+                    stream.name
+                );
+                eprintln!("not run: {arm:?} decodes no AV1 on this GPU");
+            }
+        });
+    }
+}
+
+/// [`a_suspended_session_goes_on_with_every_picture_the_streams`] on VA-API.
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_suspended_session_goes_on_with_every_picture_the_streams_on_va_api() {
+    a_suspended_session_goes_on_with_every_picture_the_streams(Arm::VaApi);
+}
+
+/// [`a_suspended_session_goes_on_with_every_picture_the_streams`] on NVDEC.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_suspended_session_goes_on_with_every_picture_the_streams_on_nvdec() {
+    a_suspended_session_goes_on_with_every_picture_the_streams(Arm::Nvidia);
 }
 
 /// Each sample of a stream of spatial layers, a video call's, lands its largest picture on `arm`
@@ -331,19 +375,31 @@ fn a_stalled_decodes_runs_hold_its_answer_until_they_are_let_go_on_va_api() {
 
 /// Audit 3406 on `arm`: each decode a stalled write fails, the hardware's write into the surface
 /// answered done 6 s after it began, is counted (`vt-decode-failed`), and said at WARN once for
-/// each class of its reason, the rest at debug.
+/// each class of its reason, the rest at debug. A picture after it whose reference went with it
+/// is dropped (`kVTVideoDecoderReferenceMissingErr`), and counted as that
+/// (`vt-decode-reference-missing`), not as a failed decode.
 fn a_stalled_writes_failed_decodes_are_each_counted_and_said_once_a_kind(arm: Arm) {
+    use super::super::vt::VT_DECODE_REFERENCE_MISSING;
+    use reims_vgpu_video::paravirt::status::VIDEO_DECODER_REFERENCE_MISSING;
+
     let schedule = Schedule::new().with(Point::WriteWait, 0, Duration::from_secs(6));
+    let before = crate::platform::counted(VT_DECODE_REFERENCE_MISSING);
     let (played, counted, _) = failed_decodes_said_once_a_kind(|| played(arm, Some(3), schedule));
-    let failed = (played.frames.iter())
-        .filter(|frame| frame.emitted.is_some_and(|status| status != 0))
-        .count();
+    let dropped = crate::platform::counted(VT_DECODE_REFERENCE_MISSING) - before;
+    let (missing, failed): (Vec<_>, Vec<_>) = (played.frames.iter())
+        .filter_map(|frame| frame.emitted.filter(|&status| status != 0))
+        .partition(|&status| status == VIDEO_DECODER_REFERENCE_MISSING);
     assert!(
-        failed > 0,
+        !failed.is_empty(),
         "the stalled write's picture fails: {}",
         played.report()
     );
-    assert_eq!(counted, failed as u64, "{}", played.report());
+    assert_eq!(
+        (counted, dropped),
+        (failed.len() as u64, missing.len() as u64),
+        "failed and dropped, as counted and as emitted: {}",
+        played.report()
+    );
     played.assert_kept();
 }
 

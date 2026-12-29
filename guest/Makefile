@@ -42,8 +42,8 @@
 #                 KC64=<an arm64 guest's kernelcache> [SET=prebuilt] [SET64=prebuilt-arm64e]
 #       check that a release's kernel collection defines every name the set
 #       it boots imports (tools/kc-imports.py): SET against KC, SET64 against
-#       KC64, each where it is given; and that KC holds the scroll dispatch in
-#       the vtable slot the x86-64 kext calls it by (tools/kc-slot.py). After
+#       KC64, each where it is given; and that each holds the scroll dispatch
+#       in the vtable slot its kext calls it by (tools/kc-slot.py). After
 #       `make prebuilt` and `make prebuilt-arm64e`, run it against the oldest
 #       release of each set (x86-64 11.7.11, arm64 14.6.1) and the newest:
 #       the SDK's headers are the newest release's, and an import an older
@@ -51,14 +51,17 @@
 #       is checked between its own MinKernel and MaxKernel. The
 #       collections are the guests' own, copied out of a guest, kept local
 #       and never committed (docs/development.md, Testing)
-#   make test   the parts' own tests: kext/, rgfxgate/, wlan/ (for x86-64, and again
+#   make test   that nothing in the kexts divides by what can be 0 (tools/divisors.py);
+#               the parts' own tests: kext/, rgfxgate/, wlan/ (for x86-64, and again
 #               for arm64) and bundle/, and on an
 #               Apple-silicon Mac bundle/'s again for arm64, natively, in a
 #               build of their own (bundle/build/arm64): the arm64 guest's
 #               bundle, with its 16 KiB pages and its own answers; then the
 #               bundle's autorelease check (bundle/tests/bundle_autorelease_check.py)
 #               over its arm64e build (bundle/build/arm64e) and over the bundles
-#               prebuilt/ and prebuilt-arm64e/ carry, as committed
+#               prebuilt/ and prebuilt-arm64e/ carry, as committed; then the names of
+#               macOS's that the bundle and the kexts use, held to the releases that have
+#               them (tools/guest-names.py, names.txt)
 #   make clean  remove build/
 #
 # Everything but prebuilt/ lands in build/ or the parts' own build/, never
@@ -119,13 +122,14 @@ set-check:
 kc-check:
 	@[ -n "$(KC)$(KC64)" ] || { echo "kc-check: give KC (an x86-64 guest's Boot KC), KC64 (an arm64 guest's kernelcache) or both" >&2; exit 2; }
 	$(if $(KC),python3 -I -B tools/kc-imports.py "$(KC)" $(SET))
-	$(if $(KC),python3 -I -B tools/kc-slot.py "$(KC)",@echo "kc-check: NOT RUN: the scroll dispatch's slot (tools/kc-slot.py): no KC given")
 	$(if $(KC64),python3 -I -B tools/kc-imports.py "$(KC64)" $(SET64))
+	python3 -I -B tools/kc-slot.py $(if $(KC),"$(KC)") $(if $(KC64),"$(KC64)")
 
 # An Apple-silicon Mac, which runs bundle/'s arm64 checks natively.
 APPLE_SILICON := $(filter arm64,$(shell uname -m))
 
 test:
+	python3 -I -B tools/divisors.py kext/src rgfxgate/src wlan/src
 	$(MAKE) -C kext test
 	$(MAKE) -C rgfxgate test
 	$(MAKE) -C wlan test
@@ -135,6 +139,9 @@ test:
 	$(MAKE) -C bundle ARCH=arm64e BUILD=build/arm64e autorelease-check
 	python3 -I -B bundle/tests/bundle_autorelease_check.py --embedded \
 		prebuilt/RgfxGate.kext/Contents/MacOS/RgfxGate prebuilt-arm64e/RgfxGate.kext/Contents/MacOS/RgfxGate
+	python3 -I -B tools/guest-names-test.py names.txt bundle/src prebuilt
+	python3 -I -B tools/guest-names.py check names.txt bundle/src bundle/build/reims-graphics.bundle \
+		bundle/build/arm64e/reims-graphics.bundle prebuilt prebuilt-arm64e
 
 clean:
 	rm -rf build

@@ -39,11 +39,12 @@
 //!   measurement on an M3 Max and an M4). The object and mesh stages' maxima and execution widths
 //!   are rt's: a mesh state's are Metal's, a stage's threads held to the device's limit of its
 //!   Vulkan stage, below Metal's 1024 on some; 0 for a stage the state has none of, and for every
-//!   one of a vertex function's state. `gpuResourceID` and `resourceIndex` are 0.
-//!   `supportIndirectCommandBuffers` is rt's, the descriptor's. `uniqueIdentifier` is one of
-//!   the compute states' count. `imageblockSampleLength` is rt's: the colour attachments' texels
-//!   as Metal packs them. Where rt refuses it (`Gap::ImageblockLength`: a colour format with no measured place in Metal's
-//!   record), the answer is 0, counted (`rt-refused-gap`).
+//!   one of a vertex function's state. `gpuResourceID` and `resourceIndex` are rt's,
+//!   as a compute state's. `supportIndirectCommandBuffers` is rt's, the descriptor's.
+//!   `uniqueIdentifier` is one of the compute states' count. `imageblockSampleLength` is rt's: the
+//!   colour attachments' texels as Metal packs them. Where rt refuses it (`Gap::ImageblockLength`:
+//!   a colour format with no measured place in Metal's record), the answer is 0, counted
+//!   (`rt-refused-gap`).
 //! - **Its slots' writes** are its functions' own, as a compute state's are its kernel's (rt's
 //!   interface of each, `texture_accesses`). A state writes no slot of a stage it has no function
 //!   of, and none has a tile function.
@@ -73,7 +74,7 @@ use crate::core::trace;
 
 use super::device::RtDevice;
 use super::pipeline::{
-    Lease, Taking, linked_functions, next_identifier, specialized, writes, written_slots,
+    Lease, Taking, identified, linked_functions, specialized, writes, written_slots,
 };
 use super::state::value;
 use super::unbuilt::{
@@ -274,20 +275,20 @@ impl RtRenderPipeline {
         self.functions.clone()
     }
 
-    /// The buffer slots a draw of it may write, by stage. rt answers the vertex and fragment
-    /// functions' alone (`writable_buffer_masks`), so a mesh state's object and mesh functions may
-    /// write every slot of theirs.
+    /// The buffer slots a draw of it may write, by stage. rt answers one mask for what runs before
+    /// the fragments (`writable_buffer_masks`): the vertex function's, or those of a mesh state's
+    /// object and mesh functions together, so a slot either of the two writes counts for both.
     pub(super) fn writable_buffers(&self) -> StageMasks {
-        let (vertex, fragment) = self.rt.writable_buffer_masks();
-        let all = match self.mesh {
-            true => u32::MAX,
-            false => 0,
+        let (before, fragment) = self.rt.writable_buffer_masks();
+        let (vertex, meshes) = match self.mesh {
+            true => (0, before),
+            false => (before, 0),
         };
         StageMasks {
             vertex,
             fragment,
-            object: all,
-            mesh: all,
+            object: meshes,
+            mesh: meshes,
         }
     }
 
@@ -758,13 +759,15 @@ fn make_mesh(
     state(WITH_MESH_DESCRIPTOR, taking, made, shape)
 }
 
-/// `make`'s answer, its time traced.
+/// `make`'s answer, its time kept for what a late frame ran over (`super::overlap`), and traced.
 fn timed<T>(make: impl FnOnce() -> T) -> T {
-    let started = trace::on().then(trace::now);
+    let started = rt::host_time();
     let made = make();
-    if let Some(started) = started {
+    let ended = rt::host_time();
+    super::overlap::render_made(started, ended);
+    if trace::on() {
         // rtpso: the nanoseconds rt's make of the state took
-        trace::event("rtpso", &[trace::now().saturating_sub(started)]);
+        trace::event("rtpso", &[ended.saturating_sub(started)]);
     }
     made
 }
@@ -797,9 +800,11 @@ fn state(
     } else {
         Vec::new()
     };
+    let device = taking.device();
     let (rt, lease) = naming_functions(named, || taking.made(sel, made))?;
     super::precision::noted(sel, rt.precision_notes());
     let written = |stage| written_slots(rt.texture_accesses(stage));
+    let unique_identifier = identified(device, |id| rt.set_gpu_resource_id(id));
     Ok(RtObj::new(RtRenderPipeline {
         vertex_written: written(rt::Stage::Vertex),
         fragment_written: written(rt::Stage::Fragment),
@@ -807,7 +812,7 @@ fn state(
         mesh_written: written(rt::Stage::Mesh),
         rt,
         lease,
-        unique_identifier: next_identifier(),
+        unique_identifier,
         mesh: shape.mesh,
         raster: shape.raster,
         formats: shape.formats,
@@ -817,10 +822,10 @@ fn state(
 }
 
 impl RenderPipeline for RtObj<RtRenderPipeline> {
-    /// 0: rt's indirect commands set no pipeline state of their own (`super::icb`), so no shader
-    /// reaches a state through it.
+    /// rt's number, as a compute state's: a function gives an indirect command the state by it
+    /// (`super::icb`, "The states functions give").
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::resource_id(self, || 0)
+        crate::recorder::resource_id(self, || self.rt.gpu_resource_id())
     }
 
     /// rt's answer; 0 where rt refuses it, counted (`rt_refused`).
@@ -864,9 +869,9 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
         self.rt.max_total_threadgroups_per_mesh_grid().into()
     }
 
-    /// 0, as [`gpu_resource_id`](Self::gpu_resource_id).
+    /// [`gpu_resource_id`](Self::gpu_resource_id)'s value, as Metal's.
     fn resource_index(&self) -> u64 {
-        0
+        self.rt.gpu_resource_id()
     }
 
     fn support_indirect_command_buffers(&self) -> bool {
@@ -1468,10 +1473,11 @@ mod tests {
             let made = library.new_function(name);
             made.expect("a function of the table")
         };
-        let [plain, cells, payload, object, memory, color] = [
+        let [plain, cells, payload, writes, object, memory, color] = [
             "m_plain",
             "m_cells",
             "m_payload",
+            "m_writes",
             "o_cells",
             "o_fn",
             "f_col",
@@ -1544,12 +1550,16 @@ mod tests {
         ] {
             assert_eq!(under.texture_slot_writes(function, 0), Some(false));
         }
-        let every = StageMasks {
-            object: u32::MAX,
-            mesh: u32::MAX,
+        // Neither of its functions writes a buffer; `m_writes` writes its slot 2, which counts for the
+        // object stage too, and for no vertex function.
+        assert_eq!(under.writable_buffers(), StageMasks::default());
+        let writes = make(&colored(&writes, None)).expect("a mesh state that writes a buffer");
+        let third = StageMasks {
+            object: 1 << 2,
+            mesh: 1 << 2,
             ..StageMasks::default()
         };
-        assert_eq!(under.writable_buffers(), every);
+        assert_eq!(writes.writable_buffers(), third);
 
         // An object function with a threadgroup memory argument, whose length a draw's encoder
         // sets.

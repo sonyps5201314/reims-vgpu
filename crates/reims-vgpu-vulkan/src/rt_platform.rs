@@ -64,8 +64,11 @@ mod guess;
 pub(crate) mod handler_times;
 pub(crate) mod heap;
 mod heaps;
+mod holders;
 pub(crate) mod icb;
 pub(crate) mod library;
+#[cfg(any(test, feature = "testkit"))]
+mod live_at_exit;
 #[cfg(target_os = "linux")]
 mod merge;
 pub mod overlap;
@@ -76,6 +79,8 @@ pub(crate) mod queue;
 pub mod raw_compute;
 pub(crate) mod render;
 pub(crate) mod render_pipeline;
+#[cfg(any(windows, test))]
+pub mod screen_rate;
 pub mod stage;
 pub(crate) mod state;
 pub mod summary;
@@ -108,15 +113,18 @@ use crate::os::{OsClock, OsThreads, OsVm};
 use crate::recorder::recorded;
 
 pub use blit::RtBlitEncoder;
-#[cfg(target_os = "linux")]
-pub use buffer::import_host_block;
 pub use buffer::{
-    KnownBlocks, RestoreFence, RtBuffer, holds_at_its_pitch, import_known, pages_memory_kind,
+    BlockHolds, IMPORTS_SCATTERED, KnownBlocks, RestoreFence, RtBuffer, holds_at_its_pitch,
+    import_known, import_known_runs, pages_memory_kind,
 };
+#[cfg(target_os = "linux")]
+pub use buffer::{import_host_block, takes_pointer};
 pub use command::RtCommandBuffer;
 pub use compute::RtComputeEncoder;
 pub use descriptor::{RateMapFields, RecordedPassDescriptor, TextureFields};
 pub use device::RtDevice;
+#[cfg(target_os = "linux")]
+pub use export::imported_back;
 pub use function_table::{RtFunctionHandle, RtFunctionTable};
 pub use heap::RtHeap;
 pub use icb::{RtIcb, RtIndirectComputeCommand, RtIndirectRenderCommand};
@@ -125,6 +133,7 @@ pub use pipeline::RtComputePipeline;
 pub use queue::RtQueue;
 pub use render::RtRenderEncoder;
 pub use render_pipeline::RtRenderPipeline;
+pub use rt::Block as RtBlock;
 pub use state::RtSampler;
 pub use texture::RtTexture;
 pub use unbuilt::Unbuilt;
@@ -134,12 +143,22 @@ use unbuilt::{RtRefusal, count_refusal, refuse};
 
 /// A reference to an object the rt platform made itself: `clone_ref` takes another, and the last
 /// one's drop frees the object. Its identity is its allocation's address.
-pub struct RtObj<T: Send + Sync + 'static>(ManuallyDrop<Arc<T>>);
+pub struct RtObj<T: Send + Sync + 'static>(
+    ManuallyDrop<Arc<T>>,
+    #[cfg_attr(
+        debug_assertions,
+        expect(dead_code, reason = "held for its drop alone")
+    )]
+    holders::Holder,
+);
 
 impl<T: Send + Sync + 'static> RtObj<T> {
     /// A new object holding `value`, with its one reference.
     pub fn new(value: T) -> RtObj<T> {
-        RtObj(ManuallyDrop::new(Arc::new(value)))
+        RtObj(
+            ManuallyDrop::new(Arc::new(value)),
+            holders::Holder::default(),
+        )
     }
 
     /// A reference that does not hold the object.
@@ -187,8 +206,10 @@ impl<T: Send + Sync + 'static> std::fmt::Debug for RtObj<T> {
 }
 
 impl<T: Send + Sync + 'static> Handle for RtObj<T> {
+    #[cfg_attr(debug_assertions, track_caller)]
     fn clone_ref(&self) -> Self {
-        RtObj(ManuallyDrop::new(Arc::clone(&self.0)))
+        let holder = holders::Holder::of(&self.0);
+        RtObj(ManuallyDrop::new(Arc::clone(&self.0)), holder)
     }
     fn id(&self) -> ObjId {
         ObjId(Arc::as_ptr(&self.0).addr().to_u64())
@@ -283,8 +304,12 @@ impl Default for RtPlatform {
     }
 }
 
-/// The bound of the let-go of a platform's drop: the release's (reims-vgpu's `LET_GO_BOUND`).
+/// The bound of the let-go of a platform's drop: the release's (reims-vgpu's `LET_GO_BOUND`), and in
+/// test builds a longer one, past which the test fails ([`live_at_exit`]).
+#[cfg(not(any(test, feature = "testkit")))]
 const DROP_LET_GO: Duration = Duration::from_secs(5);
+#[cfg(any(test, feature = "testkit"))]
+const DROP_LET_GO: Duration = live_at_exit::BOUND;
 
 /// A platform that drops lets go of its device first ([`RtPlatform::let_go_of_device`]), so that
 /// rt's teardown of it has ended when the drop returns. metal2vulkan-runtime's README (Teardown):
@@ -298,15 +323,11 @@ const DROP_LET_GO: Duration = Duration::from_secs(5);
 /// platforms tests make. A let-go past its bound is logged with what was left (handles beyond
 /// the platform's, rt's threads or GPU work, or a teardown not ended), and the devices and
 /// instances kept to the exit are left undropped, since their drops would wait with no deadline
-/// or come ahead of the teardown.
+/// or come ahead of the teardown. In a test build it ends the process as a failed test
+/// ([`live_at_exit`]).
 impl Drop for RtPlatform {
     fn drop(&mut self) {
-        if let Err(held) = self.let_go_of_device(DROP_LET_GO) {
-            log::warn!(
-                target: TARGET,
-                "the platform's drop left its device: after {DROP_LET_GO:?}, {held} still held it"
-            );
-        }
+        self.let_go_at_the_drop(DROP_LET_GO);
         std::mem::forget(std::mem::take(&mut *self.unended.lock()));
     }
 }
@@ -335,6 +356,19 @@ impl RtPlatform {
             host_memory_limit: Mutex::new(None),
             unended: Mutex::new(Vec::new()),
             letting_go: AtomicUsize::new(0),
+        }
+    }
+
+    /// The let-go of the platform's drop, within `bound`.
+    fn let_go_at_the_drop(&self, bound: Duration) {
+        if let Err(held) = self.let_go_of_device(bound) {
+            let left = format!(
+                "the platform's drop left its device: after {bound:?}, {held} still held it"
+            );
+            #[cfg(any(test, feature = "testkit"))]
+            live_at_exit::fail(&left);
+            #[cfg(not(any(test, feature = "testkit")))]
+            log::warn!(target: TARGET, "{left}");
         }
     }
 
@@ -395,7 +429,7 @@ impl RtPlatform {
     /// - it waits for every handle beyond the platform's own to go (an object, a command buffer
     ///   still running, a thread that holds one, the pool's source of blocks), looking every
     ///   [`POLL`]. Where one outlives the wait, nothing goes, and `Err` says how many still held
-    ///   it;
+    ///   it, with where each was taken in a build that counts them ([`holders`]);
     /// - it gives the device's gauges to the counts line's highest (`device::note_gauges`), as
     ///   they are with every handle but the platform's gone: rt's teardown sets them to zero, and
     ///   the counts line of an exit after a let-go is written after the teardown;
@@ -435,12 +469,16 @@ impl RtPlatform {
             {
                 break (device, LettingGo::new(&self.letting_go));
             }
-            drop(slot);
             if self.clock.now_mono() >= until {
+                let named = match slot.as_ref() {
+                    Some(Ok(device)) => holders::named(device),
+                    Some(Err(_)) | None => String::new(),
+                };
                 return Err(format!(
-                    "the rt device by {beyond} handles beyond the platform's"
+                    "the rt device by {beyond} handles beyond the platform's{named}"
                 ));
             }
+            drop(slot);
             std::thread::sleep(POLL);
         };
         let facts = device.facts();
@@ -580,6 +618,17 @@ impl Platform for RtPlatform {
 
     fn threads(&self) -> &dyn Threads {
         &self.threads
+    }
+
+    /// rt's `Device::free_given_back` of the process's device, where one was made: rt frees an
+    /// import given back at a moment no command buffer records and no submission is due, up to a
+    /// second later, as a driver may hold the device's submissions for the whole of a free.
+    fn free_given_back(&self) -> usize {
+        let made = match self.device.lock().as_ref() {
+            Some(Ok(device)) => Some(device.clone_ref()),
+            Some(Err(_)) | None => None,
+        };
+        made.map_or(0, |device| device.rt().free_given_back())
     }
 
     /// The library's threads first, then rt's: closes the live device's stage fills
@@ -992,6 +1041,65 @@ mod tests {
         ] {
             assert!(stderr.contains(line), "no {line:?}: {stderr}");
         }
+    }
+
+    /// A test that leaves its device live fails, with one line that says so, and its process never
+    /// reaches the driver's exit handlers: one whose platform's drop runs out of its bound beside a
+    /// handle left, which the line names, on the GPU the test holds. In a child process.
+    #[test]
+    fn on_vulkan_a_platform_dropped_with_its_device_held_fails_the_test() {
+        const TEST: &str =
+            "rt_platform::tests::on_vulkan_a_platform_dropped_with_its_device_held_fails_the_test";
+        if std::env::var("RVG_QUIESCE_CHILD").as_deref() == Ok(TEST) {
+            let platform = RtPlatform::new();
+            let device = (platform.system_default_device()).expect("an rt device on the GPU");
+            platform.let_go_at_the_drop(Duration::from_millis(50));
+            drop(device);
+            return;
+        }
+        let (status, stderr) = run_child(TEST);
+        assert_eq!(status, Some(live_at_exit::FAILED), "{stderr}");
+        let said = "at its process's end: the platform's drop left its device: after 50ms, the rt \
+                    device by 1 handles beyond the platform's";
+        assert!(stderr.contains(said), "no {said:?}: {stderr}");
+    }
+
+    /// A test whose platform is never dropped fails the same way, at the exit's first handler,
+    /// with the device's name, on the GPU the test holds. In a child process.
+    #[cfg(unix)]
+    #[test]
+    fn on_vulkan_a_device_live_at_the_exit_fails_the_test() {
+        const TEST: &str = "rt_platform::tests::on_vulkan_a_device_live_at_the_exit_fails_the_test";
+        if std::env::var("RVG_QUIESCE_CHILD").as_deref() == Ok(TEST) {
+            let platform = RtPlatform::new();
+            let device = (platform.system_default_device()).expect("an rt device on the GPU");
+            eprintln!("made {}", device.facts().name);
+            std::mem::forget(platform);
+            return;
+        }
+        let (status, stderr) = run_child(TEST);
+        assert_eq!(status, Some(live_at_exit::FAILED), "{stderr}");
+        let made = (stderr.lines()).find_map(|line| line.strip_prefix("made "));
+        let said = format!(
+            "at its process's end: {} (rt's gauges",
+            made.expect("a device")
+        );
+        assert!(stderr.contains(&said), "no {said:?}: {stderr}");
+    }
+
+    /// A let-go that a handle outlives says where the handle was taken, on the GPU the test holds.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_vulkan_a_let_go_says_where_a_handle_left_was_taken() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU");
+        let left = device.clone_ref();
+        drop(device);
+        let held = platform.let_go_of_device(Duration::ZERO).unwrap_err();
+        let taken = format!("by 1 handles beyond the platform's (1 at {}:", file!());
+        assert!(held.contains(&taken), "{held}");
+        drop(left);
+        assert_eq!(platform.let_go_of_device(Duration::from_secs(10)), Ok(()));
     }
 
     /// The let-go's wait for the teardown is rt's own (`Instance::wait_until_devices_torn_down`),

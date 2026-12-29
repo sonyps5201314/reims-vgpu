@@ -24,6 +24,7 @@ mod displays;
 mod equal_creates;
 mod frames;
 mod full_ring;
+mod paravirtual_saves;
 mod prepass;
 #[cfg(not(windows))]
 mod records;
@@ -2122,7 +2123,9 @@ fn handle_made(device: &GraphicsDevice<FakePlatform>, submit_off: u64) {
     );
 }
 
-/// Whether the queue's thread of the submission ring at `submit_off` sleeps with it idle.
+/// Whether the queue's thread of the submission ring at `submit_off` sleeps with it idle. The
+/// thread writes `consumer_idle`, looks at the ring once more and only then sleeps, so on the word
+/// alone a message a test publishes with no doorbell could still be taken by that look.
 fn ring_idle(device: &GraphicsDevice<FakePlatform>, submit_off: u64) -> bool {
     // SAFETY: the region is the device's, mapped while it lives; `consumer_idle` is at 0x80 of
     // the submission ring's header, which the host writes atomically.
@@ -2130,7 +2133,7 @@ fn ring_idle(device: &GraphicsDevice<FakePlatform>, submit_off: u64) -> bool {
         AtomicU32::from_ptr(device.region_base().add(submit_off as usize + 0x80).cast())
             .load(Ordering::SeqCst)
     };
-    idle == 1
+    idle == 1 && device.device.queue_parked(submit_off)
 }
 
 /// The name of the thread each raise that called the device ran on, once its calls returned.
@@ -8340,6 +8343,60 @@ fn a_release_behind_a_close_waits_for_the_close_s_buffers() {
     assert_eq!(device.control.decoder().context_states(), 0);
 }
 
+/// Once the GPU is lost, no release and no close is answered OK, though every command buffer has
+/// ended: the GPU may still run them, and the kext would give the pages they write back to the
+/// guest's system. Neither one asked before the loss, whose buffer the loss ends, nor one asked
+/// after it with nothing in flight, nor one of a block an object lies in, which the kext would
+/// else keep for its release's next try
+#[test]
+fn a_release_and_a_close_after_the_gpu_is_lost_are_answered_lost() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    const SUBMIT: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    const COMPLETE: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x2_0000;
+    const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x10_0000;
+    const SIZE: u64 = 0x1_0000;
+    const RING_DATA: u32 = 0x1_0000;
+    guest.send(&device, block_grant(1, BLOCK, SIZE));
+    guest.send(&device, block_grant(2, BLOCK + SIZE, SIZE));
+    guest.send(&device, block_grant(2, BLOCK + 2 * SIZE, SIZE));
+    assert_eq!(
+        create_queue(&device, &mut guest, 1, 1, (SUBMIT, COMPLETE), RING_DATA, 0),
+        RGFX_STATUS_OK
+    );
+    let mut ring = QueueRing::new(&device, SUBMIT, COMPLETE, u64::from(RING_DATA));
+    ring.send(&device, command_buffer(obj(1, 1), 100));
+    let held = committed(&platform, 1)[0];
+    guest.send(&device, block_release(1, BLOCK, SIZE));
+    let release = guest.seqno;
+    guest.send(&device, context_close(1));
+    let close = guest.seqno;
+    assert!(quiet(&guest), "answered with the buffer in flight");
+
+    let world = platform.world();
+    world.lose();
+    assert!(world.complete(held, CommandBufferStatus::ERROR, None, CompleteOn::Caller));
+    assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_LOST);
+    assert_eq!(answer_of(&mut guest, close), RGFX_STATUS_LOST);
+
+    guest.send(
+        &device,
+        buffer_over_host_memory(obj(2, 1), BLOCK + 2 * SIZE, 0x8000),
+    );
+    for block in [BLOCK + SIZE, BLOCK + 2 * SIZE] {
+        assert_eq!(
+            answered(&device, &mut guest, block_release(2, block, SIZE)),
+            RGFX_STATUS_LOST
+        );
+    }
+    assert_eq!(
+        answered(&device, &mut guest, context_close(2)),
+        RGFX_STATUS_LOST
+    );
+}
+
 /// A pipeline create whose compile its context's close cancelled (a process that quit with a
 /// create it posted without waiting still compiling) ends after the close and stores nothing: it
 /// makes the closed context no state again, as a late buffer or release does not.
@@ -8742,7 +8799,7 @@ fn naming_no_function(mut create: Vec<u8>) -> Vec<u8> {
 /// device refused the library its program's functions were to come from, is answered refused and
 /// counted as `decode-no-function`, not as the guest protocol error `decode-bad-reference`, which
 /// a create naming a library the device never held still is. The first create of each why and
-/// kind is logged at warn, naming its kind, and the rest are folded under it
+/// kind is logged at warn, naming its kind and its functions, and the rest are folded under it
 #[test]
 fn a_create_naming_no_function_is_counted_apart_from_a_bad_reference() {
     let count = crate::platform::counted;
@@ -8781,9 +8838,12 @@ fn a_create_naming_no_function_is_counted_apart_from_a_bad_reference() {
             .count()
     };
     assert_eq!(not_carried_out.len(), 3, "{not_carried_out:?}");
-    assert_eq!(logged("a render pipeline create", "NoFunction"), 1);
+    // Each line ends with the functions its create names, where it names one.
+    let named = "NoFunction; by name: fragment fmain";
+    assert_eq!(logged("a render pipeline create", named), 1, "{lines:?}");
     assert_eq!(logged("a compute pipeline create", "NoFunction"), 1);
-    assert_eq!(logged("a compute pipeline create", "BadReference"), 1);
+    let named = "BadReference; by name: kernel cmain";
+    assert_eq!(logged("a compute pipeline create", named), 1, "{lines:?}");
 }
 
 /// A `HEAP_CREATE` of a Private Automatic heap `obj_id` of 1 MiB.
@@ -10404,9 +10464,9 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     write_writers(&device, BLOCK + WRITERS, &[(obj(1, 1), 5)]);
     guest.send(&device, present_surface(0x77));
     presents_waiting(&device, 1);
-    present_call::say_returned(present_call::begin(false).end());
+    present_call::say_returned(present_call::begin("FIFO").end());
     let began = reims_vgpu_graphics::trip::now_ns();
-    let call = present_call::begin(false);
+    let call = present_call::begin("FIFO_LATEST_READY");
     std::thread::sleep(Duration::from_millis(1000));
     let early = said();
     // Where the host let the test stand meanwhile, a line by now is right.
@@ -10416,7 +10476,7 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     );
     assert!(eventually(|| !said().is_empty()), "said while it is held");
     present_call::say_returned(call.end());
-    let call = present_call::begin(true);
+    let call = present_call::begin("MAILBOX");
     std::thread::sleep(Duration::from_millis(2500));
     present_call::say_returned(call.end());
     logging::clear_hook();
@@ -10425,7 +10485,10 @@ fn a_present_the_window_system_holds_is_said_in_the_log() {
     assert!((lines.iter()).all(|(level, _)| *level == log::Level::Info));
     let held = seconds_after(&lines[0].1, "the window system holds a window's frame for ");
     assert!(
-        held >= 2.0 && lines[0].1.contains("vkQueuePresentKHR with FIFO: "),
+        held >= 2.0
+            && lines[0]
+                .1
+                .contains("vkQueuePresentKHR with FIFO_LATEST_READY: "),
         "{lines:?}"
     );
     let took = seconds_after(
@@ -10508,6 +10571,9 @@ fn what_stands_the_vm_still_is_in_the_title() {
     device.disk_full(true);
     assert!(note().contains("the disk is full"));
     device.disk_full(false);
+    device.disk_waits(true);
+    assert!(note().contains("disk does not answer"));
+    device.disk_waits(false);
     assert_eq!(device.quiesce(), Ok(()));
     assert!(note().contains("being saved"));
     device.unquiesce();
@@ -11088,6 +11154,19 @@ fn shown_objects(
     Some((shown, made))
 }
 
+/// A shown cached surface's block let go of after the GPU is lost: its release is answered lost
+/// once the copies it waits for have ended, the display's own and its cache's into its pages, so
+/// the guest keeps the surface's pages
+#[test]
+fn a_shown_cached_block_s_release_after_the_gpu_is_lost_is_answered_lost() {
+    let (device, platform, _ram, mut guest, page) = unrefreshed_surface_device();
+    let surface = (obj(1, 2), obj(1, 3));
+    show_cached_surface(&device, &mut guest, page, (surface.0, surface.1, 1));
+    platform.world().lose();
+    let release = release_cached_surface(&device, &mut guest, surface);
+    assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_LOST);
+}
+
 /// A shown cached block's release, on a device whose display runs no refresh and whose guest
 /// never turned its `VBLANK` on, is answered once the display's copy has finished, with no
 /// refresh: the display then shows its own copy, which lies in no block, and by the guest's read
@@ -11642,8 +11721,9 @@ fn a_release_of_a_block_the_display_showed_before_is_answered_with_no_frame_draw
 /// memory is the host's (`ApiPlatform::shapes_in_place`) and is an image of the platform's own on
 /// a GPU of its own memory: the test checks which of the two the shape took, so it runs as one of
 /// each kind on a GPU of each kind. The device offers the surface hold where the GPU's memory is
-/// the host's, and a shape lies in place only there: the test checks the offer goes with the
-/// shape's form. A headless device over guest RAM as QEMU gives it, its driver taking the surface
+/// the host's, and a shape lies in place only there, unless its driver takes neither the RAM nor
+/// the region by its address, as RADV takes no page of a memfd's, and makes there copy nothing: the
+/// test checks the offer goes with the way the block's pages were imported. A headless device over guest RAM as QEMU gives it, its driver taking the surface
 /// hold where the device offers it, names a cached block of four pages, makes a buffer over them
 /// and a 64-texel BGRA8 texture over its IOSurface, rows 256 bytes apart, presents it, destroys
 /// the texture and its buffer, releases the block and presents nothing more. The display then
@@ -11658,7 +11738,8 @@ fn a_release_of_a_block_the_display_showed_before_is_answered_with_no_frame_draw
 /// no linear image of render-target usage over host memory, and refuses this texture's
 /// descriptor, of `ShaderRead | RenderTarget`, over the pages' pointer as `host-memory`. Measured
 /// there: the test makes no shape in place, counts that refusal alone, once, and counts the
-/// release as the own image's
+/// release as the own image's. The pages' address is taken first here, as where the host makes no
+/// dma-buf of them, so how they were imported says whether the GPU takes it
 #[test]
 fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it() {
     use crate::graphics::decode::surface_pages::guest_ram;
@@ -11670,6 +11751,7 @@ fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it
     const HOLD_NO_WORD: &str = "rt-shape-hold-no-word";
     // The block: its header, its hold page, whose first word is its hold word, and its runs.
     const BLOCK_SIZE: u64 = 4 * RGFX_SURFACE_HOLD_ROOM;
+    reims_vgpu_vulkan::rt_platform::buffer::take_pointers_first();
     let platform = <DefaultPlatform as ApiPlatform>::process();
     let gpu = platform.metal_device(None).expect("a GPU device");
     let in_place = platform.shapes_in_place(&gpu);
@@ -11699,9 +11781,9 @@ fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it
         hold,
         "the surface hold taken where the device offers it"
     );
-    assert_eq!(
-        hold, in_place,
-        "the device offers the surface hold where, and only where, shapes lie in place"
+    assert!(
+        in_place || !hold,
+        "the device offers the surface hold only where shapes lie in place"
     );
 
     let mut guest = Guest::new(&device);
@@ -11780,6 +11862,16 @@ fn on_vulkan_a_shown_cached_block_s_release_is_answered_with_no_present_after_it
         "the display shows the surface"
     );
     let shapes_in_place = counted(IN_PLACE) - made_in_place;
+    // Nothing but the block's pages is imported by now, and not even they where the platform
+    // refuses the shape over the host's memory, as on a Mac.
+    let by_address = counted("rt-imports-pointer") != 0;
+    let as_dma_bufs = counted("rt-imports-dma-buf") + counted("rt-imports-dma-bufs") != 0;
+    if in_place && (by_address || as_dma_bufs) {
+        assert_eq!(
+            hold, by_address,
+            "the hold offered where the block's pages were imported by their address"
+        );
+    }
     // The refusals of this shape's make: each code counted since, with its count since.
     let refused: Vec<(&str, u64)> = (refusals().into_iter())
         .filter_map(|(c, n)| {
@@ -14839,6 +14931,27 @@ fn a_texture_over_a_pages_buffer_is_answered_where_the_driver_took_the_hold() {
     }
 }
 
+/// The surface hold is offered where the GPU, which shares the CPU's memory, takes the guest's RAM
+/// or the device's region by its address, asked of a page of each: only a make in place over such
+/// an import copies bytes out and back, so a guest of a device that takes neither (RADV, of a
+/// memfd's pages) waits for no make.
+#[test]
+fn the_hold_is_offered_where_the_gpu_takes_ram_or_the_region_by_address() {
+    for (ram, region) in [(true, true), (true, false), (false, true), (false, false)] {
+        // The region is asked of only where the RAM is not taken so.
+        let answers = if ram { vec![true] } else { vec![false, region] };
+        crate::platform::fake_takes_pointers(&answers);
+        let (device, _platform, _ram, _) = surface_device_taking_ext(8, 0, None, |offered| offered);
+        let offered = device.mmio_read(RGFX_REG_FEATURES_EXT.into());
+        assert_eq!(
+            offered & RGFX_FEATURE_EXT_SURFACE_HOLD != 0,
+            ram || region,
+            "RAM taken {ram}, the region {region}"
+        );
+        assert_eq!(device.control.decoder().surface_hold_taken(), ram || region);
+    }
+}
+
 /// Starts a device whose driver writes `take` of what `FEATURES_EXT` offers into
 /// `DRIVER_FEATURES_EXT`, as the kexts do, checks that the host took the hold where `hold` says,
 /// then makes a `TEXTURE_FROM_BUFFER` and a `LINEAR_TEXTURE_FROM_BUFFER` over a buffer a
@@ -14991,6 +15104,81 @@ fn a_texture_over_a_pages_buffer_the_platform_refuses_is_answered_refused() {
     assert_eq!(answer, (made_seqno, RGFX_STATUS_OK));
     assert_eq!(counted(CREATES_ANSWERED) - answered, 2);
     assert_eq!(counted(CREATES_ANSWERED_REFUSED) - refused, 1);
+    assert!(guest.quiet_for(50), "nothing more answered");
+}
+
+/// A texture over a `Managed` buffer over a pages buffer is not answered; the guest's bundle asks
+/// for it right behind its create (`PAGES_BUFFER_ADDRESS`), and that is answered only once the
+/// platform's make of the texture returned, `OK`, or `REFUSED` where it made none. The make may
+/// copy the pages' bytes out and back, so the guest's thread writes them only after it
+#[test]
+fn an_ask_behind_a_texture_over_managed_pages_is_answered_once_it_is_made() {
+    use reims_vgpu_graphics::wire::{RGFX_CMD_MANAGED_BUFFER_CREATE, RgfxManagedBufferCreate};
+    use reims_vgpu_vulkan::core::testkit::Step;
+
+    let (device, platform, _ram, page) =
+        surface_device_taking_ext(8, 0, None, |_| RGFX_FEATURE_EXT_SURFACE_HOLD);
+    let mut guest = Guest::new(&device);
+    guest.send(&device, block_grant(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
+    guest.send(&device, resource_id_chunk(1, 0));
+    let mut pages = surface_pages(&device, page, &[(5, 2), (1, 1)]);
+    pages.extend_from_slice(
+        RgfxSurfacePagesCache {
+            flags: RGFX_SURFACE_PAGES_PRIVATE,
+            reserved_04: 0,
+        }
+        .as_bytes(),
+    );
+    guest.send(&device, pages);
+    let answer = complete_of(&guest.event().expect("the SURFACE_PAGES' answer"));
+    assert_eq!(answer, (guest.seqno, RGFX_STATUS_OK));
+    guest.send(&device, buffer_over_pages(obj(1, 11), 3 * page));
+    let managed = RgfxManagedBufferCreate {
+        header: RgfxMsgHeader::of(RGFX_CMD_MANAGED_BUFFER_CREATE, 0, 0),
+        obj_id: obj(1, 12),
+        gpu_address: 0,
+        cpu_buffer_obj_id: obj(1, 11),
+        length: 3 * page,
+        options: 1 << 4,
+        reserved_34: 0,
+    };
+    guest.send(&device, managed.as_bytes().to_vec());
+
+    let (create, _) = RgfxTextureCreate::read_from_prefix(&texture_create(0, 0)).unwrap();
+    let ask_behind = |guest: &mut Guest, texture: u64, index: u64| {
+        let mut over = RgfxTextureFromBuffer::read_from_bytes(&texture_from_buffer(
+            texture,
+            index,
+            obj(1, 12),
+        ))
+        .unwrap();
+        over.desc = RgfxTextureDescriptor {
+            width: 16,
+            height: 16,
+            ..create.desc
+        };
+        guest.send(&device, over.as_bytes().to_vec());
+        let ask = RgfxPagesBufferAddress {
+            header: RgfxMsgHeader::of(RGFX_CMD_PAGES_BUFFER_ADDRESS, 0, 0),
+            obj_id: texture,
+        };
+        guest.send(&device, ask.as_bytes().to_vec());
+    };
+    let answer = |guest: &mut Guest| {
+        let answer = RgfxPagesAnswer::read_from_bytes(&guest.event().expect("an answer")).unwrap();
+        (answer.header.seqno, answer.status, answer.gpu_address)
+    };
+    let make = "newTextureWithDescriptor:offset:bytesPerRow:";
+    let held = HeldCall::new();
+    (platform.faults()).at("MTLBuffer", make, 0, Fault::Hold(held.clone()));
+    ask_behind(&mut guest, obj(1, 13), 1);
+    assert!(held.reached(Duration::from_secs(10)), "the make begun");
+    assert!(guest.quiet_for(50), "nothing answered while it is made");
+    held.open();
+    assert_eq!(answer(&mut guest), (guest.seqno, RGFX_STATUS_OK, 0));
+    platform.script().push(make, Step::Nil);
+    ask_behind(&mut guest, obj(1, 14), 2);
+    assert_eq!(answer(&mut guest), (guest.seqno, RGFX_STATUS_REFUSED, 0));
     assert!(guest.quiet_for(50), "nothing more answered");
 }
 
@@ -15238,7 +15426,8 @@ fn a_pages_block_is_answered_before_its_view_s_import_where_the_guest_took_impor
 
 /// View imports, as metal2vulkan-runtime's make a pages block's view's
 /// (`ApiPlatform::view_imports`), each at an address of its own, that wait while held: what a
-/// test gives [`surface_device_importing`]. Its drop lets them go on.
+/// test gives [`surface_device_importing`]. Its drop lets them go on. A stretch of the region, which
+/// the device's own make asks for (`decode::region_stretch`), is refused at once.
 struct HeldImports {
     /// Shut while it holds true.
     gate: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
@@ -15254,7 +15443,10 @@ impl HeldImports {
         let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (held, counted) = (Arc::clone(&gate), Arc::clone(&begun));
         let imports: crate::platform::ViewImports<FakePlatform> =
-            Arc::new(move |_, _, _, _, then| {
+            Arc::new(move |_, _, length, _, then| {
+                if length == 4 << 20 {
+                    return None;
+                }
                 let n = counted.fetch_add(1, Ordering::SeqCst) as u64;
                 let (shut, opened) = &*held;
                 let mut shut = shut.lock();
@@ -15280,6 +15472,53 @@ impl HeldImports {
     fn begun(&self) -> usize {
         self.begun.load(Ordering::SeqCst)
     }
+}
+
+/// Where an import may write bytes of its pages back as it found them (a Windows host's), a device's
+/// make imports the first 16 MiB of the kext's blocks, 4 MiB at a time, before it returns, and lets
+/// go of them with the device. A platform whose imports write nothing imports none ahead, and
+/// neither does a device made to load a VM's state (`decode::region_stretch`, "Ahead of the guest")
+#[test]
+fn a_device_imports_the_first_blocks_ahead_where_imports_write() {
+    const FIRST: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    let made = |loads_snapshot| {
+        let platform = Arc::new(FakePlatform::new());
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let freed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asks, frees) = (Arc::clone(&asked), Arc::clone(&freed));
+        crate::platform::fake_view_imports(
+            &platform,
+            Arc::new(move |_, at, length, _, then| {
+                asks.lock().push((at.as_ptr::<u8>().addr() as u64, length));
+                let frees = Arc::clone(&frees);
+                let forget: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    frees.fetch_add(1, Ordering::SeqCst);
+                    then();
+                });
+                let at = 0x6_0000_0000 + ((asks.lock().len() as u64) << 24);
+                Some((at, forget, crate::platform::fake_known_switch()))
+            }),
+        );
+        let config = GraphicsConfig {
+            loads_snapshot,
+            ..GraphicsConfig::default()
+        };
+        let device = GraphicsDevice::with_platform(platform, config).unwrap();
+        let base = device.region_base().addr() as u64;
+        let asked: Vec<(u64, u64)> = (asked.lock().iter())
+            .map(|&(at, length)| (at - base, length))
+            .collect();
+        assert_eq!(freed.load(Ordering::SeqCst), 0);
+        drop(device);
+        let all = asked.len();
+        assert!(eventually(|| freed.load(Ordering::SeqCst) == all));
+        asked
+    };
+    assert_eq!(made(false), []);
+    crate::platform::fake_imports_write_pages();
+    let ahead: Vec<_> = (0..4).map(|n| (FIRST + (n << 22), 4 << 20)).collect();
+    assert_eq!(made(false), ahead);
+    assert_eq!(made(true), []);
 }
 
 impl Drop for HeldImports {
@@ -16874,6 +17113,9 @@ fn on_vulkan_a_presented_surface_at_an_odd_width_reads_row_for_row() {
             &device,
             buffer_over_host_memory(obj(1, 10 + 2 * n), at, length),
         );
+        // The buffer's import may write the first byte of a page back as it found it
+        // (`ApiPlatform::imports_write_pages`), so the pixels come after it.
+        carried_out_of(&device, &mut guest, 1);
         // SAFETY: the surface lies in the block just granted, in the device's region.
         unsafe {
             let base = device.region_base().add(at as usize);
@@ -17172,7 +17414,9 @@ fn an_encoder_of_ordinary_h264_lists_a_rate_control() {
 }
 
 /// A codec the video finds after its caps are written is added behind them, once, however often
-/// it is told, and nothing else of the caps changes; past the last slot it is dropped.
+/// it is told, and nothing else of the caps changes; past the last slot it is dropped. Found gone,
+/// the caps are as they were written: a guest that reads them then is told of no encoder, as on a
+/// host that never had one.
 #[test]
 fn a_codec_found_later_is_added_to_the_written_caps() {
     let region = Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap();
@@ -17193,22 +17437,27 @@ fn a_codec_found_later_is_added_to_the_written_caps() {
         rate_controls: 1,
         ..RgfxVideoEncodeCaps::default()
     };
-    add_video_codec(&region, written, &codec, &encode);
+    set_later_codec(&region, written, Some(&(codec, encode)));
     let mut want = written;
     want.codec_count = 2;
     want.codecs[1] = codec;
     want.encode[1] = encode;
     assert_eq!(read(), want);
 
-    // Caps answered since the codec was found list it already.
-    add_video_codec(&region, want, &codec, &encode);
+    set_later_codec(&region, written, None);
+    assert_eq!(read(), written);
+    set_later_codec(&region, written, Some(&(codec, encode)));
+    assert_eq!(read(), want);
+
+    // Caps that list the codec already.
+    set_later_codec(&region, want, Some(&(codec, encode)));
     assert_eq!(read(), want);
 
     let full = RgfxVideoCaps {
         codec_count: RGFX_VIDEO_CAPS_CODECS as u32,
         ..written
     };
-    add_video_codec(&region, full, &codec, &encode);
+    set_later_codec(&region, full, Some(&(codec, encode)));
     assert_eq!(read(), want);
 }
 
@@ -17556,35 +17805,39 @@ fn vt_decoders_list_vp9_beside_the_others_where_the_caps_decode_it() {
     assert_eq!(vt_decoders(&newer).len(), 2);
 }
 
-/// VideoToolbox's paravirtual path lists an arm64 guest every decoder and encoder of the host's,
-/// and an x86-64 guest none, so the x86-64 guest's kext publishes no service (`vt_features`) and
-/// its hardware video stays AppleGVA's.
+/// VideoToolbox's paravirtual path lists an arm64 guest every decoder and encoder of the host's.
+/// An x86-64 guest is listed the AV1 decoder alone, the one its AppleGVA lacks, so its H.264 and
+/// HEVC stay AppleGVA's, and none where the host decodes no AV1, so its kext publishes no service
+/// (`vt_features`).
 #[test]
-fn an_x86_64_guest_is_listed_no_paravirtual_decoder_or_encoder() {
-    let decoder = |codec| paravirt::Decoder {
+fn an_x86_64_guest_is_listed_the_host_s_av1_decoder_alone() {
+    use paravirt::Codec::{Av1, H264, Hevc, Vp9};
+    let decoders = [H264, Hevc, Vp9, Av1].map(|codec| paravirt::Decoder {
         codec,
         profiles: vec![0],
         max_level: 62,
-    };
-    let decoders = vec![
-        decoder(paravirt::Codec::H264),
-        decoder(paravirt::Codec::Hevc),
-        decoder(paravirt::Codec::Vp9),
-        decoder(paravirt::Codec::Av1),
-    ];
+    });
     let encoders = vec![paravirt::Encoder {
-        codec: paravirt::Codec::H264,
+        codec: H264,
         profiles: Vec::new(),
         max_width: 4096,
         max_height: 4096,
     }];
     assert_eq!(
-        vt_lists(GuestArch::Arm64, decoders.clone(), encoders.clone()),
-        (decoders.clone(), encoders.clone())
+        vt_lists(GuestArch::Arm64, decoders.to_vec(), encoders.clone()),
+        (decoders.to_vec(), encoders.clone())
     );
-    let (x86_decoders, x86_encoders) = vt_lists(GuestArch::X86_64, decoders, encoders);
-    assert!(x86_decoders.is_empty() && x86_encoders.is_empty());
-    assert_eq!(vt_features(&paravirt::Host::new(x86_decoders)), 0);
+    let (listed, no_encoders) = vt_lists(GuestArch::X86_64, decoders.to_vec(), encoders.clone());
+    assert_eq!(listed, decoders[3..]);
+    assert!(no_encoders.is_empty());
+    assert_eq!(
+        vt_features(&paravirt::Host::new(listed)),
+        RGFX_FEATURE_VT_MESSAGES
+    );
+    // The same host without AV1's decoder.
+    let (none, _) = vt_lists(GuestArch::X86_64, decoders[..3].to_vec(), encoders);
+    assert!(none.is_empty());
+    assert_eq!(vt_features(&paravirt::Host::new(none)), 0);
 }
 
 /// The pool takes as many of the addresses its config gives as the GPU's memory heaps hold,
@@ -18354,10 +18607,16 @@ fn a_guest_that_took_pool_addresses_is_answered_each_block_s_gpu_address() {
 /// A `PRIVATE_TAKE` by context `context` of `length` bytes, as the kext posts it.
 #[cfg(not(windows))]
 fn private_take(context: u32, length: u64) -> Vec<u8> {
+    private_take_for(context, length, RGFX_PRIVATE_HOLDS_ANYTHING)
+}
+
+/// [`private_take`], of a block for what `holds` says.
+#[cfg(not(windows))]
+fn private_take_for(context: u32, length: u64, holds: u32) -> Vec<u8> {
     RgfxPrivateTake {
         header: RgfxMsgHeader::of(RGFX_CMD_PRIVATE_TAKE, 0, 0),
         context,
-        reserved_14: 0,
+        holds,
         length,
     }
     .as_bytes()
@@ -18492,6 +18751,39 @@ fn a_guest_s_private_block_is_taken_held_by_its_objects_and_given_back() {
     // The control thread carries out the host's side of the reset after `reset` returns.
     device.reset();
     assert!(eventually(|| blocks.held().is_empty()));
+}
+
+/// A `PRIVATE_TAKE`'s word of what its block holds stays with the block: a heap in one for buffers
+/// alone makes nothing, where a buffer is made; a word the device does not know, or none, takes a
+/// block for anything, whose heap is made
+#[cfg(not(windows))]
+#[test]
+fn a_private_take_s_word_keeps_heaps_out_of_a_block_for_buffers() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let device = headless(&raised);
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_PRIVATE_BLOCKS >> 32) as u32,
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let words = [
+        (RGFX_PRIVATE_HOLDS_ANYTHING, true),
+        (RGFX_PRIVATE_HOLDS_BUFFERS, false),
+        (RGFX_PRIVATE_HOLDS_BUFFERS + 1, true),
+        (u32::MAX, true),
+    ];
+    for (n, (word, heap_made)) in (1..).step_by(2).zip(words) {
+        guest.send(&device, private_take_for(1, 0x1_0000, word));
+        let (status, block, _) = private_block(&mut guest);
+        assert_eq!(status, RGFX_STATUS_OK);
+        guest.send(&device, private_heap_at(obj(1, n), block, 0x4000));
+        let buffer = obj(1, n + 1);
+        guest.send(&device, private_buffer_at(buffer, block + 0x8000, 0x1000));
+        assert!(eventually(|| device.decoder_gpu_address(buffer).is_some()));
+        let heap = device.decoder_gpu_address(obj(1, n));
+        assert_eq!(heap, heap_made.then_some(block), "word {word}");
+    }
 }
 
 /// A context's give of its Private block asks only whether an object of its own lies in it:
@@ -18819,6 +19111,32 @@ fn a_snapshot_is_refused_while_the_gpu_s_work_does_not_end() {
     };
     assert_eq!(refused("snapshot refused"), 1, "{lines:?}");
     assert_eq!(refused("snapshot load refused"), 1, "{lines:?}");
+}
+
+/// A load has the platform free what it was given back and has yet to free, whose GPU addresses
+/// the snapshot's blocks may need
+#[test]
+fn a_load_has_the_imports_given_back_freed() {
+    use reims_vgpu_vulkan::core::host::HostPtr;
+    use reims_vgpu_vulkan::core::platform::HostRange;
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let bytes = saved(&device).unwrap();
+
+    let (loader, platform) = headless_on(&raised);
+    platform.world().run_deallocators_late();
+    let mut memory = vec![0u64; 512];
+    let freed = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&freed);
+    // SAFETY: the memory outlives the buffer and its deallocator, which runs below at the latest.
+    let host = unsafe { HostRange::new(HostPtr::from_ptr(memory.as_mut_ptr()), 4096) };
+    let free = Box::new(move || done.store(true, Ordering::SeqCst));
+    let made = (platform.device()).new_buffer_over_host_memory(host, 0, Some(free));
+    drop(made.expect("a buffer over the memory"));
+    assert!(!freed.load(Ordering::SeqCst));
+    assert_eq!(kind(loaded(&loader, &bytes)), Ok(()));
+    assert!(freed.load(Ordering::SeqCst));
 }
 
 /// `device`'s snapshot, whole.

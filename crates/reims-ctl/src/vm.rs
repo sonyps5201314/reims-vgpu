@@ -1,9 +1,10 @@
 //! A VM: its directory, and the settings in its `vm.toml`.
 //!
-//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place), its
-//! firmware copies, `qemu.pid` while QEMU runs, the QMP socket where the path is short enough,
-//! and `logs/`. The registry (`vms.toml` in the config directory) lists each VM by its name and
-//! directory, so a VM may live anywhere.
+//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place),
+//! `disk.starts` (what the guest's starts read, `crate::runtime::starts`), its firmware copies,
+//! `qemu.pid` while QEMU runs, the QMP socket where the path is short enough, and `logs/`. The
+//! registry (`vms.toml` in the config directory) lists each VM by its name and directory, so a VM
+//! may live anywhere.
 //!
 //! A save writes `vm.toml` over the file as it is ([`Vm::save`]), so settings a newer reims-ctl
 //! added stay, in their place and form, when an older one saves the VM.
@@ -25,7 +26,7 @@ pub const CONFIG_FILE: &str = "vm.toml";
 /// VM's installer kind and SMC key, which settings held before 2026-10-12; and a VM's own QEMU,
 /// an x86-64 VM's own accelerator, CPU and option ROM, and the keeping of its OpenCore image as
 /// it was, which settings held from 2026-12-11 ([`RETIRED_PER_VM`]).
-pub(crate) const RETIRED: [&str; 10] = [
+const RETIRED: [&str; 10] = [
     "video_acceleration",
     "display.hidpi",
     "display.refresh",
@@ -1113,7 +1114,8 @@ pub struct Q35 {
     /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
     /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
     /// or removes where it keeps an image of the other format, while its bytes are these
-    /// ([`crate::opencore::renew_keeping`]).
+    /// ([`crate::opencore::renew_keeping`]). Two of them, a space between, while a renewal puts
+    /// another image there, and after one that was stopped at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencore_kept: Option<String>,
     /// OVMF's code and variables (copies in the VM's directory).
@@ -1443,6 +1445,15 @@ pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
 }
 
 impl VmConfig {
+    /// These settings written over `old`, the text of `file`, a `vm.toml` or a snapshot's copy of
+    /// one, where there is one ([`crate::record::text_over`]): the keys this build retired
+    /// ([`RETIRED`]) go, and an ECID that is an integer past 2^63 becomes text ([`ecid::as_text`]),
+    /// which the edit could not read. The one way to edit a VM's settings.
+    pub(crate) fn text_over(&self, file: &Path, old: Option<String>) -> Result<String> {
+        let old = old.map(ecid::as_text);
+        crate::record::text_over(self, file, old.as_deref(), &RETIRED)
+    }
+
     /// Refuses settings no VM can have, and those that lack the ones of its machine.
     pub fn check(&self) -> Result<()> {
         self.check_settings()?;
@@ -1919,10 +1930,9 @@ impl Vm {
 
     /// Writes the settings into `vm.toml`, over the file as it is: what another build of
     /// reims-ctl wrote there and this one does not know stays in its place and form, and the
-    /// keys an older build wrote that this one retired ([`RETIRED`]) go
-    /// ([`crate::record::text_over`]). An ECID that is an integer past 2^63 becomes text
-    /// (`ecid::as_text`). Refused, with the file left as it is, where this build
-    /// can't read it, or can't keep what it holds through the save ([`crate::record::Refused`]);
+    /// keys an older build wrote that this one retired go ([`VmConfig::text_over`]). Refused, with
+    /// the file left as it is, where this build can't read it, or can't keep what it holds through
+    /// the save ([`crate::record::Refused`]);
     /// and while the VM is suspended ([`crate::suspend`]), as it comes back with those it had, or
     /// held by another command ([`crate::hold`]), as a start is by one that saves them too.
     pub fn save(&self) -> Result<()> {
@@ -1930,8 +1940,8 @@ impl Vm {
         crate::suspend::refuse_saved(self, "its settings can't change")?;
         self.config.check()?;
         let file = self.dir.join(CONFIG_FILE);
-        let old = crate::record::old_text(&file)?.map(ecid::as_text);
-        let text = crate::record::text_over(&self.config, &file, old.as_deref(), &RETIRED)?;
+        let old = crate::record::old_text(&file)?;
+        let text = self.config.text_over(&file, old)?;
         crate::record::replace(&file, text.as_bytes())
             .with_context(|| format!("write {}", file.display()))
     }
@@ -2204,8 +2214,8 @@ impl Registry {
     }
 
     /// Fails where the registry's lock can't be opened, so that no change of it can be made
-    /// ([`changing`]), with what mends that: asked before a create's download, which would
-    /// otherwise end in a VM that is on no list.
+    /// ([`changing`]), with what mends that, or where its disk has no room for a longer list: asked
+    /// before a create's download, which would otherwise end in a VM that is on no list.
     pub fn changeable() -> Result<()> {
         let path = paths::registry_file().with_extension("lock");
         std::fs::create_dir_all(paths::config_dir()).map_err(|e| unopened(&path, e))?;
@@ -2217,7 +2227,17 @@ impl Registry {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        // A list with one VM more, beside it: a full disk is told of here too.
+        let file = paths::registry_file();
+        let beside = crate::record::beside(&paths::real(&file));
+        let mut more = std::fs::read(&file).unwrap_or_default();
+        more.resize(more.len() + 4096, b'#');
+        let wrote = crate::record::private_file(&beside).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &more)?;
+            reims_restore::sys::synced(&f)
+        });
+        let _ = reims_restore::sys::steps::remove_file(&beside);
+        wrote.with_context(|| format!("the list of VMs, {}, can't be written", paths::tilde(&file)))
     }
 
     fn change_within<T>(
@@ -2445,8 +2465,9 @@ pub(crate) mod tests {
                 assert_eq!(drive(Path::new(p)), is, "{p}");
             }
             let link = env.root.join("drive");
-            std::os::unix::fs::symlink(env.root.join("not-attached"), &link).unwrap();
-            assert!(gone(&link.join("vms/x")) && away(&link.join("vms/x")));
+            if crate::testenv::links(env.root.join("not-attached"), &link) {
+                assert!(gone(&link.join("vms/x")) && away(&link.join("vms/x")));
+            }
         }
     }
 
@@ -2520,9 +2541,9 @@ pub(crate) mod tests {
             for b in &devices {
                 cfg.audio.input = a.clone();
                 cfg.audio.output = b.clone();
-                let text =
-                    crate::record::text_over(&cfg, Path::new("vm.toml"), Some(&old), &RETIRED)
-                        .unwrap_or_else(|e| panic!("save refused for {a:?}/{b:?}: {e:#}"));
+                let text = cfg
+                    .text_over(Path::new("vm.toml"), Some(old.clone()))
+                    .unwrap_or_else(|e| panic!("save refused for {a:?}/{b:?}: {e:#}"));
                 let back: VmConfig = toml::from_str(&text).unwrap();
                 assert_eq!(&back.audio.input, a, "input {a:?}");
                 assert_eq!(&back.audio.output, b, "output {b:?}");
@@ -3984,6 +4005,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A list of VMs that can't be written, as one on a full disk can't, is told of before a create
+    /// downloads: the look for it writes a longer one beside it, and leaves nothing.
+    #[test]
+    fn a_list_that_cannot_be_written_is_told_of_at_once() {
+        let env = crate::testenv::Env::new("registry-unwritable");
+        Registry::change(&mut |_| {}, |reg| reg.add("a", &env.root.join("a"))).unwrap();
+        let list = paths::registry_file();
+        let before = std::fs::read(&list).unwrap();
+        let names = || std::fs::read_dir(list.parent().unwrap()).unwrap().count();
+        Registry::changeable().unwrap();
+        let there = names();
+        let mut told = Vec::new();
+        reims_restore::sys::steps::refused_in_turn(
+            |turn| turn.run(Registry::changeable),
+            |answer, step| {
+                assert_eq!(std::fs::read(&list).unwrap(), before, "{step}");
+                if let Err(e) = answer {
+                    let e = format!("{e:#}");
+                    assert!(
+                        e.contains("the list of VMs") && names() == there,
+                        "{step}: {e}"
+                    );
+                    told.push(step.split(' ').next().unwrap().to_string());
+                }
+            },
+        );
+        assert_eq!(told, ["private_file", "sync"]);
+    }
+
     /// A lock that can't be opened for a moment, as where a virus scanner holds it on Windows, ends
     /// no change, also at the end of a wait for another reims-ctl: its time runs from the first open
     /// that failed, not from the wait's start. Here its mode keeps the file from the test's user,
@@ -4031,30 +4081,48 @@ pub(crate) mod tests {
     #[test]
     fn a_change_of_the_registry_waits_while_another_gets_its_own_done() {
         let _env = crate::testenv::Env::new("registry-long-changes");
+        // They go on past two whole waits, and say how many changes they made and the longest they
+        // went without one.
         let busy = |lets_go: Duration| {
+            let mut last = Instant::now();
             let lock = changing_by_another();
             std::thread::spawn(move || {
                 let since = Instant::now();
+                let mut longest = Duration::ZERO;
                 let mut reg = Registry::load().unwrap();
-                // Written with no wait for the drive, as `save` waits: that can take longer than
-                // the change below waits for one.
+                // Written with no wait for the drive, as `save` waits.
                 while since.elapsed() < lets_go {
                     std::thread::sleep(Duration::from_millis(100));
                     let name = format!("theirs{}", reg.vms.len());
                     reg.add(&name, Path::new("/vms/theirs")).unwrap();
                     let list = toml::to_string(&reg).unwrap();
                     std::fs::write(paths::registry_file(), list).unwrap();
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
                 }
                 drop(lock);
-                reg.vms.len()
+                (reg.vms.len(), longest.max(last.elapsed()))
             })
         };
-        let other = busy(Duration::from_secs(5));
-        let wait = Some(Duration::from_secs(2));
-        let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
-        Registry::change_within(wait, &mut |_| (), ours).unwrap();
-        let theirs = other.join().unwrap();
-        assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
+        // Where the host was so busy that they changed nothing for a whole wait, its refusal was
+        // right and the round says nothing: a longer one follows.
+        let waited = [2, 12, 48]
+            .map(Duration::from_secs)
+            .into_iter()
+            .any(|wait| {
+                let other = busy(wait * 5 / 2);
+                let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+                let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
+                let (theirs, longest) = other.join().unwrap();
+                if changed.is_err() && longest >= wait {
+                    std::fs::remove_file(paths::registry_file()).unwrap();
+                    return false;
+                }
+                changed.unwrap();
+                assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
+                true
+            });
+        assert!(waited, "this host kept a file from being written for 48 s");
 
         // Let go of once the wait has said for whom it waits.
         let mut stuck = Some(changing_by_another());
@@ -4383,7 +4451,7 @@ pub(crate) mod tests {
         .unwrap();
 
         // A QEMU that reims-ctl started from the recorded directory, which names its pid file so.
-        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir), 30);
+        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir));
         let reg = Registry::load().unwrap();
         let vm = reg.open("old").unwrap();
         let running = crate::runtime::running(&vm);
