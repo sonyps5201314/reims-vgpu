@@ -66,6 +66,7 @@ use crate::core::platform::device::{
 };
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::icb::{KeptCommands, LiveStates};
+use crate::core::platform::os::Clock as _;
 use crate::core::platform::stage::StageFills;
 use crate::core::platform::types::{ArgumentLayout, NsErrorText, PixelFormatInfo, SizeAndAlign};
 use crate::core::platform::values::{
@@ -187,6 +188,7 @@ counts! {
     "rt-translations-loaded" translations_loaded;
     "rt-translation-ns" translation_nanos;
     "rt-cache-lookup-ns" cache_lookup_nanos;
+    "rt-pipeline-cache-part-read-ns" pipeline_cache_part_read_nanos;
     "rt-pipelines-created" pipelines_created;
     "rt-pipeline-creation-ns" pipeline_creation_nanos;
     "rt-pipeline-cache-hits" pipeline_cache_hits;
@@ -264,6 +266,7 @@ counts! {
     // each let go of between.
     "rt-shared-remade-after-frees" shared_remade_after_frees;
     "rt-private-remade-after-frees" private_remade_after_frees;
+    "rt-shared-long-reuses" shared_long_reuses;
     "rt-submit-barriers" submit_barriers;
     "rt-managed-over-releases" managed_over_releases;
     "rt-managed-over-release-copies" managed_over_release_copies;
@@ -344,6 +347,7 @@ counts! {
     "rt-rows-content-ns-most" rows_content_max_nanos;
     "rt-pipeline-creation-max-ns" pipeline_creation_max_nanos;
     "rt-cache-lookup-max-ns" cache_lookup_max_nanos;
+    "rt-pipeline-cache-part-read-max-ns" pipeline_cache_part_read_max_nanos;
     "rt-imports-held-most" imports_held_max;
     "rt-imports-held-bytes-most" imports_held_bytes_max;
 }
@@ -747,6 +751,10 @@ fn folded_counts(m: &rt::Metrics) -> Vec<Figure> {
     let mut all: Vec<Figure> = over.collect();
     all.extend(unkept_kind_counts(m).map(measure));
     all.extend(one_field_counts(m));
+    // The takes of Shared memory that had to allocate on the calling thread.
+    let takes = &m.shared_take_allocations;
+    all.push(measure(("rt-shared-take-allocations", takes.count)));
+    all.push(measure(("rt-shared-take-allocation-bytes", takes.bytes)));
     let (scheduled, held) = (
         long_waits(&m.commit_to_scheduled),
         long_waits(&m.event_holds),
@@ -2785,6 +2793,23 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         })
     }
 
+    /// rt makes a Shared allocation of 16 MiB on a thread of its own once a take left it no wholly
+    /// free one, and tells of its end by its bytes alone: idle, as no block lies in it. A take
+    /// lowers them before it answers, so memory taken before this call is not counted as ready. Where
+    /// rt makes none, as for want of memory, this waits `within`.
+    fn wait_shared_ready(&self, within: std::time::Duration) -> bool {
+        let clock = crate::os::OsClock::new();
+        let began = clock.now_mono();
+        let unit = rt::MemoryClass::Shared.block_len();
+        while self.rt().counters().gauges().shared_idle_bytes < unit {
+            if clock.now_mono().saturating_duration_since(began) >= within {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
     /// rt's `Device::settle_managed_copies`.
     fn settle_managed_copies(&self) -> Result<(), String> {
         (self.rt().settle_managed_copies()).map_err(|error| {
@@ -3357,6 +3382,24 @@ mod tests {
         let of = |code: &str| (now.iter()).find(|f| f.code == code).map(|f| f.now);
         assert_eq!(of("rt-shared-remade-after-frees"), Some(3));
         assert_eq!(of("rt-private-remade-after-frees"), Some(4));
+    }
+
+    /// A returned copy counts as a reuse only once rt actually places another long block in it.
+    #[test]
+    fn shared_takes_count_new_allocations_apart_from_long_reuses() {
+        let mut m = rt::Metrics::default();
+        m.shared_take_allocations.count = 2;
+        m.shared_take_allocations.bytes = 72 << 20;
+        m.shared_long_reuses = 6;
+        let now = folded_counts(&m);
+        let of = |code: &str| {
+            now.iter()
+                .find(|f| f.code == code && !f.degrades)
+                .map(|f| f.now)
+        };
+        assert_eq!(of("rt-shared-take-allocations"), Some(2));
+        assert_eq!(of("rt-shared-take-allocation-bytes"), Some(72 << 20));
+        assert_eq!(of("rt-shared-long-reuses"), Some(6));
     }
 
     /// The figures rt answers as a row of fields go to the codes of their row in its order

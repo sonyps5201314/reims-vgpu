@@ -148,7 +148,7 @@ use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::present_call;
 use reims_vgpu_vulkan::core::raise::{Raise, RaiseId, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
-use reims_vgpu_vulkan::core::work::SerialQueue;
+use reims_vgpu_vulkan::core::work::{SerialQueue, standby};
 use reims_vgpu_vulkan::first_time;
 use reims_vgpu_vulkan::rt_platform::RestoreFence;
 use reims_vgpu_vulkan::rt_platform::device::serves_a_device;
@@ -779,6 +779,8 @@ pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
     awaits: Awaits<P>,
     /// The guest, which what writes its memory back as it found it holds meanwhile.
     _guest: reims_vgpu_vulkan::guest_hold::Guest,
+    /// The threads that stand ready for what the guest asks, on the process's own platform.
+    _ready: Option<standby::Ready>,
 }
 
 /// What a device made to load a snapshot ([`GraphicsConfig::loads_snapshot`]) puts off until the
@@ -809,6 +811,13 @@ pub const LET_GO_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 /// before it is refused. A command buffer that waits for an event the guest signals never ends
 /// while the VM is stopped.
 pub(crate) const GPU_IDLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a load waits for the platform to have Shared memory ready for the guest's first takes
+/// ([`GpuDevice::wait_shared_ready`]). A make took up to 1.6 s on a Radeon 780M (measured, 12-28).
+/// The VM's picture stands still for the wait, as it would for the make once the guest runs.
+///
+/// [`GpuDevice::wait_shared_ready`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::wait_shared_ready
+const SHARED_READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a snapshot's save, and a quiesce for one, waits for the pipelines being compiled before
 /// it is refused. A cold compile can take a minute, and the VM's picture stands still meanwhile.
@@ -970,6 +979,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// (none, or one its driver refused).
     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
         entry::run(|| {
+            // Before the GPU's driver is loaded.
+            let ready = P::is_process(&platform).then(standby::keep_ready);
             let count = display_count(&config)?;
             let pool_host = pool_host(&config)?;
             let pool_host_memory = config.pool_host_memory;
@@ -1455,6 +1466,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 holds.iter().any(|held| held.holds(block))
             }));
             let presents = Arc::new(PresentQueue::new(presented.clone()));
+            presents.drawn_by_the_windows();
             // A present that waits for its surface's fill is shown as the fill finishes.
             let waiting = Arc::downgrade(&presents);
             decoder.on_fill_done(Arc::new(move || {
@@ -1720,6 +1732,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     video: Mutex::new(awaited_video),
                 },
                 _guest: guest,
+                _ready: ready,
             })
         })
     }
@@ -3078,8 +3091,28 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
             }
 
+            // The memory the guest's first copies of its surfaces take, made while nothing of the
+            // guest's is submitted: a driver may hold every submission for the whole of a make. Of
+            // 32 makes of 20 ms or more after a resume, 23 came within 2 s of it, most at these
+            // pieces, and held up command buffers for 55 to 190 ms (measured, 12-29). The save says
+            // whether the device had any: a guest whose surfaces lie in place needs none.
+            let clock = control.platform.clock();
+            let began = clock.now_mono();
+            if snap.live_values.copy_pieces {
+                control.decoder().make_staging_pieces_now(&control.device);
+            }
+            let ready = !blocks || control.device.wait_shared_ready(SHARED_READY_WITHIN);
+            // Last, as nothing makes memory now: on Linux a page's first touch beside a make can hold
+            // up every thread that asks for the address space, the vCPUs among them, until the make
+            // ends. In 37 resumes on a Radeon 780M the vCPUs stood so three times, for 68 to 80 ms,
+            // about when the first copies wrote into these pieces (measured, 12-30). Left to those
+            // copies where the platform still makes memory: a touch would wait for that make.
+            if snap.live_values.copy_pieces && ready {
+                control.decoder().map_staging_pieces();
+            }
+
             log::info!(
-                "snapshot_load summary: dev_queues={} surface_pages={} records={} presented={:?} events={} shared_events={} bufs={} caches={}",
+                "snapshot_load summary: dev_queues={} surface_pages={} records={} presented={:?} events={} shared_events={} bufs={} caches={}, the first copies' memory {} in {} ms",
                 dev_snap.queues.len(),
                 n_surface_pages,
                 n_records,
@@ -3088,8 +3121,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 snap.live_values.shared_events.len(),
                 snap.live_values.buffers.len(),
                 snap.live_values.surface_caches.len(),
+                if snap.live_values.copy_pieces {
+                    "made"
+                } else {
+                    "not needed"
+                },
+                clock
+                    .now_mono()
+                    .saturating_duration_since(began)
+                    .as_millis(),
             );
             Self::gpu_idle(&control, Refused::load)?;
+            for presented in &control.presented {
+                presented.answers.loaded();
+            }
             self.go_on();
             control.decoder().post_owed(&snap.shares);
             self.device.resumed();
@@ -3451,6 +3496,9 @@ pub(crate) struct DisplayHold {
     /// texture takes it off at its next look, whether or not the window draws (`direct`, "A
     /// surface the display let go of").
     handed: AtomicBool,
+    /// Whether the display shows the texture before its writers have finished on the GPU
+    /// (`present`'s module doc, "Drawn behind its writers"): only the platform's queue may read it.
+    unfinished: AtomicBool,
 }
 
 impl DisplayHold {
@@ -3463,7 +3511,17 @@ impl DisplayHold {
             queued: false,
             stamps: summary::DrawStamps::default(),
             handed: AtomicBool::new(false),
+            unfinished: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the texture's writers may still run on the GPU ([`DisplayHold`]'s `unfinished`).
+    #[cfg_attr(
+        all(not(test), not(target_os = "linux")),
+        expect(dead_code, reason = "only Linux's window has a plane")
+    )]
+    pub(crate) fn unfinished(&self) -> bool {
+        self.unfinished.load(Ordering::Acquire)
     }
 
     /// Whether the display handed the texture over ([`DisplayHold`]'s `handed`).
@@ -3569,6 +3627,11 @@ impl<P: Platform> ShownTexture<P> {
     pub(crate) fn block_len(&self) -> Option<u64> {
         self.hold.span.map(|(_, size)| size)
     }
+
+    /// Whether every write of it is the platform's work ([`DisplayHold`]'s `queued`).
+    pub(crate) fn queued(&self) -> bool {
+        self.hold.queued
+    }
 }
 
 /// A texture the display showed before ([`Presented`]'s `retired`).
@@ -3663,14 +3726,22 @@ pub(crate) enum Shows<P: Platform> {
     Kept,
 }
 
+/// A present shown before its writers finished ([`Presented::show_unfinished`]): its number among
+/// the presents shown, its surface's hold, and that of the surface shown before.
+type ShownUnfinished = (u64, Arc<DisplayHold>, Option<Arc<DisplayHold>>);
+
+/// What a present's show takes, given back where nothing was shown.
+type NotShown<P> = (Shows<P>, Option<ColorChange>, PresentAnswer);
+
 /// The IOSurface the display pipe shows in place of the scanout (`PRESENT_SURFACE`): the texture
 /// the decoder made over it, which the window's sink draws into the next drawable (`sink`), and
 /// the presents' answers, given at the first refresh of the device's display after their show,
 /// once no draw of the window that may read the surface of a present before them holds them: a
 /// draw holds them until the guest's next write of that surface is queued behind it, or until it
 /// has finished ([`PresentAnswers`], [`DrawnPresents::after`]). The window draws a present when
-/// it is made, and again where the window needs a frame (a new layout, the cursor): each present
-/// is the guest's own, and none is batched or repeated by the GPU's work. The texture's block is
+/// it is made, or once the GPU's queue has the work that writes it (`present`'s module doc, "Drawn
+/// behind its writers"), and again where the window needs a frame (a new layout, the cursor): each
+/// present is the guest's own, and none is batched or repeated by the GPU's work. The texture's block is
 /// held until the next present, the device's reset or the device's end, and each draw of it until
 /// it has finished ([`DisplayHold`]); the texture itself is let go of at the device's refresh
 /// after the next present, or at its reset (`retired`). At the release of a cached surface's
@@ -3717,6 +3788,11 @@ pub(crate) struct Presented<P: Platform> {
     /// The display's view of the copy it shows, or showed last, by which a release finds that
     /// copy among the textures it showed before (`retired`) ([`Self::copy_for_release`]).
     copy_view: Mutex<Weak<ShownView<P>>>,
+    /// The presents not yet shown, and the display's number among theirs, once there are any.
+    waits_in: OnceLock<(Weak<PresentQueue<P>>, usize)>,
+    /// Whether its window draws a present behind its writers (`present`'s module doc, "Drawn
+    /// behind its writers"): its frames go to the platform's queue, and its plane takes none.
+    behind: AtomicBool,
 }
 
 /// For the tests: the timing lines' clock stays at 0.
@@ -3748,7 +3824,62 @@ impl<P: Platform> Presented<P> {
             color: Mutex::new((0, Arc::default())),
             copies: OnceLock::new(),
             copy_view: Mutex::new(Weak::new()),
+            waits_in: OnceLock::new(),
+            behind: AtomicBool::new(false),
         }
+    }
+
+    /// The presents of display `display` not yet shown wait in `queue`.
+    pub(crate) fn waits_in(&self, queue: Weak<PresentQueue<P>>, display: usize) {
+        let _ = self.waits_in.set((queue, display));
+    }
+
+    /// Whether the window draws a present behind its writers from now on: said by its render
+    /// thread at each draw.
+    pub(crate) fn draw_behind(&self, behind: bool) {
+        self.behind.store(behind, Ordering::Release);
+    }
+
+    /// A present may be drawn behind its writers now: the window is asked for a frame, where it
+    /// draws one so. Waits for nothing.
+    pub(crate) fn ask_behind(&self) {
+        if !self.behind.load(Ordering::Acquire) {
+            return;
+        }
+        let window = self.window.lock().clone();
+        if let Some(window) = window {
+            window.new_frame();
+        }
+    }
+
+    /// How many frames the window was asked for, where the display has one.
+    pub(crate) fn frames_asked(&self) -> Option<u64> {
+        (self.window.lock().as_ref()).map(|window| window.frames_asked())
+    }
+
+    /// The window's draw showed what the display had once `frames` were asked of it, so they ask for
+    /// no other: a present asks for one as it may be drawn, and again as its writers finish where
+    /// the draw had not come to it.
+    pub(crate) fn frames_drawn(&self, frames: Option<u64>) {
+        let window = self.window.lock().clone();
+        if let (Some(window), Some(frames)) = (window, frames) {
+            window.frames_drawn(frames);
+        }
+    }
+
+    /// The window's render thread draws a frame now that goes to the platform's queue: the
+    /// presents whose writers' work the GPU's queue has are shown first
+    /// ([`PresentQueue::show_behind`]). How many frames were asked of it by then, all of which a
+    /// draw answers that reads what the display shows after this ([`Self::frames_drawn`]). Called
+    /// with none of the display's locks held.
+    pub(crate) fn show_behind(&self) -> Option<u64> {
+        if self.behind.load(Ordering::Acquire)
+            && let Some((queue, display)) = self.waits_in.get()
+            && let Some(queue) = queue.upgrade()
+        {
+            return queue.show_behind(*display);
+        }
+        self.frames_asked()
     }
 
     /// What the display shows changed: a present was shown, the colour was set, or a surface's
@@ -3783,6 +3914,7 @@ impl<P: Platform> Presented<P> {
             queued,
             stamps: summary::DrawStamps::default(),
             handed: AtomicBool::new(false),
+            unfinished: AtomicBool::new(false),
         });
         if let Some((at, size)) = span {
             self.holds.keep((at, size), &hold);
@@ -4099,6 +4231,85 @@ impl<P: Platform> Presented<P> {
         answer: PresentAnswer,
         taken: present::Taken,
     ) -> Option<Arc<DisplayHold>> {
+        let (stamped, anew) = (Self::stamped(&shows), matches!(shows, Shows::Surface(..)));
+        let (hold, handed) = self.shows_now(shows, color, taken);
+        let window = self.window.lock().clone();
+        match window {
+            Some(window) => {
+                let shown = self.answers.shown_as(answer, taken, anew);
+                if let Some(stamped) = stamped {
+                    stamped.stamps.shown(taken.at(), shown);
+                }
+                window.new_frame();
+                window.await_frame(false);
+                if handed {
+                    window.look_now();
+                }
+            }
+            None => self.answers.answered_at_show(answer, taken),
+        }
+        hold
+    }
+
+    /// [`Self::show`] of a surface's present, by the window's render thread as it is about to draw
+    /// it, whose writers the GPU's queue has and may still run: its number among the presents
+    /// shown, its surface's hold and that of the one shown before. Its answer waits for
+    /// [`Self::finished`], and so does the word that the picture stands no more. Given back with
+    /// nothing changed where no window draws it so.
+    pub(crate) fn show_unfinished(
+        &self,
+        shows: Shows<P>,
+        color: Option<ColorChange>,
+        answer: PresentAnswer,
+        taken: present::Taken,
+    ) -> Result<ShownUnfinished, Box<NotShown<P>>> {
+        let window = self.window.lock().clone();
+        let of = match &shows {
+            Shows::Surface(_, Some(shown)) => Some(Arc::clone(&shown.hold)),
+            _ => None,
+        };
+        let (Some(window), Some(of)) = (window, of) else {
+            return Err(Box::new((shows, color, answer)));
+        };
+        of.unfinished.store(true, Ordering::Release);
+        let stamped = Self::stamped(&shows);
+        let (hold, handed) = self.shows_now(shows, color, taken);
+        let (shown, number) = self.answers.shown_unfinished(answer, taken);
+        if let Some(stamped) = stamped {
+            stamped.stamps.shown(taken.at(), shown);
+        }
+        if handed {
+            window.look_now();
+        }
+        Ok((number, of, hold))
+    }
+
+    /// The writers of present `number`, whose surface `hold` holds, have finished: it is answered
+    /// as one shown now ([`Self::show_unfinished`]).
+    pub(crate) fn finished(&self, number: u64, hold: &DisplayHold) {
+        hold.unfinished.store(false, Ordering::Release);
+        self.answers.finished(number);
+        self.await_frame(false);
+    }
+
+    /// The hold that keeps the show of `shows` for the summary's draws, where the summary is on.
+    fn stamped(shows: &Shows<P>) -> Option<Arc<DisplayHold>> {
+        match shows {
+            Shows::Surface(_, Some(shown)) if summary::on() => Some(Arc::clone(&shown.hold)),
+            _ => None,
+        }
+    }
+
+    /// The display shows `shows`, of a present `taken` then, from now, through the colour stages
+    /// `color` sets: the hold of the texture shown before, and whether a release of its block waits
+    /// for it, so the window is to look.
+    fn shows_now(
+        &self,
+        shows: Shows<P>,
+        color: Option<ColorChange>,
+        taken: present::Taken,
+    ) -> (Option<Arc<DisplayHold>>, bool) {
+        let anew = matches!(shows, Shows::Surface(..));
         if let Some(change) = color {
             let mut shown = self.color.lock();
             let mut next = DisplayColor::clone(&shown.1);
@@ -4118,17 +4329,14 @@ impl<P: Platform> Presented<P> {
         if let Shows::Surface(_, Some(shown)) = &shows {
             reims_vgpu_vulkan::recorder::present(&shown.texture);
         }
-        // Its hold keeps its show for the summary's draws, where the summary is on.
-        let stamped = match &shows {
-            Shows::Surface(_, Some(shown)) if summary::on() => Some(Arc::clone(&shown.hold)),
-            _ => None,
-        };
-        let anew = matches!(shows, Shows::Surface(..));
         let hold = match shows {
             Shows::Kept => None,
             Shows::Surface(id, texture) => self.swap(id, texture),
         };
         self.changed();
+        if anew {
+            self.say_first_since_load(taken);
+        }
         // The texture shown before, where a release of its block waits for it, is handed over
         // once the display no longer shows it, and the window asked for a look: a plane that
         // still shows it takes it off at that look, whether or not the window draws (`direct`,
@@ -4137,22 +4345,22 @@ impl<P: Platform> Presented<P> {
         let handed = hold
             .as_ref()
             .is_some_and(|hold| hold.hand_over_if_awaited());
-        let window = self.window.lock().clone();
-        match window {
-            Some(window) => {
-                let shown = self.answers.shown_as(answer, taken, anew);
-                if let Some(stamped) = stamped {
-                    stamped.stamps.shown(taken.at(), shown);
-                }
-                window.new_frame();
-                window.await_frame(false);
-                if handed {
-                    window.look_now();
-                }
-            }
-            None => self.answers.answered_at_show(answer, taken),
+        (hold, handed)
+    }
+
+    /// The display shows a picture of a present `taken` then: the first since the VM's load has a
+    /// line, which tells a report how long the person looked at the picture of the save, and whether
+    /// the guest was late with a new one or its drawing took long
+    /// ([`PresentAnswers::first_since_load`]).
+    fn say_first_since_load(&self, taken: present::Taken) {
+        if let Some([came, shown]) = self.answers.first_since_load(taken) {
+            log::info!(
+                "the guest's first picture since the VM's load is shown {} ms after the load ended: \
+                 the guest presented it after {} ms",
+                shown.as_millis(),
+                came.as_millis()
+            );
         }
-        hold
     }
 
     /// The display shows `texture` (the surface `id`'s), or the scanout for `None`: the hold of
@@ -5977,6 +6185,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             wanted: Some(wanted),
             submitted: Some(submitted),
             reflection: Some(reflection),
+            taken: queue.and_then(|queue| self.presents.queue_taken(queue)),
             ahead,
         }
     }

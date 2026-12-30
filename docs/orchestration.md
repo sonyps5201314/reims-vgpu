@@ -50,9 +50,11 @@ starts none.
   master's newest ended run is red, but with `--fixes-ci`, for the mend. Once
   the mend has landed, that run stops no push, and nothing waits for the mend's
   own run: the newest tip's run covers both.
-- **The Windows host's tests run behind the push**, and nothing waits for them, so
-  a red one is easily missed. The landing keeps a record that it owes them until
-  they end green. The next push is refused while such a run ended red, or never
+- **The Windows host's tests and `tests-at-rest` run behind the push**, and nothing
+  waits for them, so a red one is easily missed. The second has the tests that make
+  an rt device run one at a time from a card's lowest clock, on a machine that must
+  be empty (`land.atrest` in git's configuration). The landing keeps a record that
+  it owes each until it ends green. The next push is refused while such a run ended red, or never
   ended, and nobody said why: read it, then name it with `--behind TIP=WHY`, what
   it found and who mends it. The mend need not be in yet, so it holds nothing up.
   Each later landing prints the reason, until such a run ends green.
@@ -87,7 +89,10 @@ starts none.
 - potluck alone decides what runs when. A job says what it needs (a GPU, its
   RAM, the whole machine) and how urgent it is (`--priority`: a landing's
   legs 5, a lane's jobs 3), and nobody writes permits, tokens or bookings for
-  it. Where two jobs must not meet, the dispatch says so.
+  it. Where two jobs must not meet, the dispatch says so. A lane whose
+  measurement no other job of ours may start beside holds the machine for
+  it, `scripts/internal/hold.py MACHINE LANE 90m`, and ends the hold
+  (`--end MACHINE LANE`) as its last job ends.
 - A job that asks for no `--gpu` finds no Vulkan driver and no CUDA card, as
   `dispatch.sh` starts it, so a test in it that needs a card fails at once. A
   card that no job may touch is one value of git's `land.never-gpu`: a job with

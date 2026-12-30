@@ -56,7 +56,9 @@
 //!   an attachment, a blit's or a synchronize's), or a view of one, notes the bytes of the buffer
 //!   it lies over (`RtTexture::over`), and every byte of the buffer where it is rt's texture over
 //!   both planes of a surface (`RtTexture::is_two_plane`), whose bytes it names plane 0's of, or
-//!   where it lies over none of them. A use of a Managed buffer with a device copy, or of a
+//!   where it lies over none of them. A blit's copy out of a part of a texture that lies in a
+//!   copy whose GPU writes are dropped, its image in place, notes the part's rows alone
+//!   (`super::blit`'s `note_blit_rows`). A use of a Managed buffer with a device copy, or of a
 //!   texture over one, notes the ranges named to it and not yet taken alone, but a synchronize
 //!   ("Named to a device copy"). Metal asks no more: a command buffer's work reaches the
 //!   resources its encoders set and those they declare, `useResource:` for a resource reached
@@ -66,11 +68,12 @@
 //!   its members; a shader reaches another resource's bytes only through that resource's
 //!   address, which makes the copy escaped (below), and no header names a byte past a buffer's
 //!   length as the buffer's. Ranges join where their 4 KiB chunks overlap or touch, keeping up
-//!   to [`MAX_RANGES`] runs each for reads and writes. A sync visits those chunks alone
-//!   ("Compared a chunk at a time"). Every other use syncs the whole of the copy: a
-//!   heap over the copy, whose resources its work may reach through their addresses; a texture
-//!   over a heap in it, or over a buffer that went; a range apart from [`MAX_RANGES`] others; and
-//!   an escaped copy (below). A copy of pages whose GPU writes are dropped is written whole,
+//!   to [`MAX_RANGES`] runs each for reads and writes. A read of a copy whose writes are
+//!   dropped can also keep a longer series of equally spaced rows ([`ReadRows`]). A sync
+//!   visits those chunks alone ("Compared a chunk at a time"). Every other use syncs the whole of
+//!   the copy: a heap over the copy, whose resources its work may reach through their addresses; a
+//!   texture over a heap in it, or over a buffer that went; a range apart from [`MAX_RANGES`]
+//!   others with which it forms no such series; and an escaped copy (below). A copy of pages whose GPU writes are dropped is written whole,
 //!   whatever its uses reach, at a commit whose uses can write it as rt finds ("Refined by what
 //!   rt's recorded commands actually write"), at each sync while such a command buffer is in
 //!   flight and at the first after ("Writes dropped"), and one of unchanging pages whole again
@@ -205,10 +208,12 @@
 //! - **Compared a chunk at a time** (`CHUNK`, 4 KiB): at a commit, a chunk of the pages is copied
 //!   out with a raw copy, as memory the guest writes at any time is read, and compared with the
 //!   base's (the copy's where the chunk has no base, "The base"); at a completion, a chunk of the
-//!   copy is compared with the base's in place, and each word from the first block that differs
-//!   on is read again, as work still in flight may write the copy meanwhile (`first_diff_words`,
-//!   `Copied::merge_back`). Only a chunk that differs is compared a word and then a byte at a
-//!   time, and stored byte by byte where not all of a word's bytes change.
+//!   copy is compared with the base's in place. Each is compared 64 bytes at a time
+//!   (`first_diff_block`), and only a block that differs a word and then a byte at a time; at a
+//!   completion each word of such a block is read again, as work still in flight may write the copy
+//!   meanwhile (`Copied::merge_back`). A word of which not all bytes change is stored byte by byte
+//!   where the other side may have written the rest, into the pages and into a chunk of the copy
+//!   that has a base, and whole into a chunk of the copy with none.
 //! - **Writes dropped** where the copy is of pages whose GPU writes Metal drops ([`Kind::Drops`]:
 //!   pages their process maps read-only, `super::buffer`'s docs, "Read-only memory"): nothing is
 //!   ever written into the pages, and the copy has no base. A commit whose uses can write the copy
@@ -246,12 +251,15 @@
 //! ([`SYNC_NS_CODE`]); by kind ([`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`]), the commits that
 //! use a copy, the bytes the syncs went through (the writable copies' compared, the read-only
 //! ones' written, the unchanging ones' written again), and their nanoseconds, of which the
-//! writable copies' completions' part ([`MERGE_NS_CODE`]); the most KiB the live copies' blocks
+//! writable copies' completions' part ([`MERGE_NS_CODE`]); the copies out of textures over a
+//! read-only copy that sync their rows alone ([`TEXTURE_ROWS_CODE`]), and the bytes that a long
+//! series of rows left unsynced ([`ROWS_SAVED_BYTES_CODE`]); the most KiB the live copies' blocks
 //! and their bases held at once ([`LIVE_MOST_KIB_CODE`], [`BASE_MOST_KIB_CODE`]); as each copy of
-//! pages whose writes are dropped is made, its KiB, by whether the pages are unchanging and how
-//! their process maps them ([`UNCHANGING_KIB_CODE`], [`UNCHANGING_COW_KIB_CODE`],
-//! [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits declared to rt
-//! ([`DECLARATIONS_CODE`]), with the commits that declared one ([`DECLARING_COMMITS_CODE`]).
+//! pages whose writes are dropped is made, it and its KiB, by whether the pages are unchanging and
+//! how their process maps them ([`MADE_READ_ONLY_CODE`], [`UNCHANGING_KIB_CODE`],
+//! [`UNCHANGING_COW_KIB_CODE`], [`READ_ONLY_KIB_CODE`]); and the escaped copies the commits
+//! declared to rt ([`DECLARATIONS_CODE`]), with the commits that declared one
+//! ([`DECLARING_COMMITS_CODE`]).
 
 use std::collections::BTreeMap;
 use std::iter::Peekable;
@@ -327,6 +335,16 @@ pub const NS_CODES: [&str; KINDS] = [
     "rt-copied-unchanging-sync-ns",
 ];
 
+/// The code whose count is the copies out of a part of a texture over a read-only copy whose rows
+/// alone the commit syncs, as the texture lies in the copy in place (`super::blit`'s
+/// `note_blit_rows`; the module's docs, "Synced for the command buffers that use it").
+pub const TEXTURE_ROWS_CODE: &str = "rt-copied-read-only-texture-regions";
+
+/// The code whose count is the bytes of read-only copies that the commits left as they were, their
+/// uses reading a longer series of rows than [`MAX_RANGES`] ([`ReadRows`]): the copy's length less
+/// what the sync wrote, once a sync.
+pub const ROWS_SAVED_BYTES_CODE: &str = "rt-copied-read-only-row-saved-bytes";
+
 /// The code whose count is the uses of a tiled texture over a copy that synced none of its bytes,
 /// as the texture owed no take ([`TiledOver`]), each once a command buffer.
 pub const TILED_KEPT_CODE: &str = "rt-copied-tiled-uses-kept";
@@ -345,6 +363,18 @@ pub const UNCHANGING_COW_KIB_CODE: &str = "rt-copied-unchanging-cow-kib";
 /// The code whose count is the KiB of the copies made of pages whose GPU writes are dropped and
 /// which may change ([`import`], [`Kind::Drops`]).
 pub const READ_ONLY_KIB_CODE: &str = "rt-copied-read-only-kib";
+
+/// The codes whose counts are the copies made of pages whose GPU writes are dropped, by what their
+/// KiB are counted by: of pages that may change ([`READ_ONLY_KIB_CODE`]), of unchanging pages
+/// with no write in their maximum protection ([`UNCHANGING_KIB_CODE`]), and of unchanging pages
+/// mapped private and copy-on-write ([`UNCHANGING_COW_KIB_CODE`]). Each such copy counts under
+/// one of the three, once, and they sum to `super::buffer`'s
+/// [`IMPORTS_READ_ONLY`](super::buffer::IMPORTS_READ_ONLY).
+pub const MADE_READ_ONLY_CODE: &str = "rt-imports-read-only-mutable";
+/// See [`MADE_READ_ONLY_CODE`].
+pub const MADE_UNCHANGING_CODE: &str = "rt-imports-read-only-unchanging";
+/// See [`MADE_READ_ONLY_CODE`].
+pub const MADE_UNCHANGING_COW_CODE: &str = "rt-imports-read-only-unchanging-cow";
 
 /// The code whose count is the render passes with an attachment over a copy whose writes are
 /// dropped ([`store_outs`]): the 5300M and the UHD 630 complete such a pass, its store dropped
@@ -397,6 +427,9 @@ pub(super) const CHUNK: usize = 4096;
 
 /// A chunk's 8-byte words.
 const WORDS: usize = CHUNK / 8;
+
+/// The bytes of a chunk compared with no branch between them ([`first_diff_block`]).
+const BLOCK: usize = 64;
 
 /// `MTLResourceUsageRead`.
 const USAGE_READ: u64 = 1;
@@ -678,18 +711,19 @@ fn register_copied(
     kind: Kind,
     release: NoCopyDeallocator,
 ) -> Result<rt::Block, Uncopied> {
-    let code = match kind {
+    let codes = match kind {
         Kind::Merges => None,
-        Kind::Drops => Some(READ_ONLY_KIB_CODE),
+        Kind::Drops => Some((MADE_READ_ONLY_CODE, READ_ONLY_KIB_CODE)),
         Kind::Unchanging {
             copy_on_write: false,
-        } => Some(UNCHANGING_KIB_CODE),
+        } => Some((MADE_UNCHANGING_CODE, UNCHANGING_KIB_CODE)),
         Kind::Unchanging {
             copy_on_write: true,
-        } => Some(UNCHANGING_COW_KIB_CODE),
+        } => Some((MADE_UNCHANGING_COW_CODE, UNCHANGING_COW_KIB_CODE)),
     };
-    if let Some(code) = code {
-        crate::answer::count_measure_by(code, len.div_ceil(1024));
+    if let Some((made, kib)) = codes {
+        crate::answer::count_measure(made);
+        crate::answer::count_measure_by(kib, len.div_ceil(1024));
     }
     *copied.release.lock() = Some(release);
     let copied = Arc::new(copied);
@@ -919,8 +953,62 @@ impl CopyUse {
 }
 
 /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
-/// and writes ([`Ranges`]). One more on either side takes the whole copy on that side.
+/// and writes ([`Ranges`]) before falling back to a regular series of reads or the whole copy.
 const MAX_RANGES: usize = 16;
+
+/// Equally spaced rows of the same byte length, including both ends. Only a read of
+/// [`Kind::Drops`] uses this form. Every row was clamped to the copy before it was added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadRows {
+    // Keep the payload within the two words beside a Vec's capacity. A buffer's
+    // length fits 32 bits (rt::MAX_BUFFER_LENGTH). Larger block offsets fall back.
+    first: u32,
+    width: u32,
+    pitch: u32,
+    last: u32,
+}
+
+impl ReadRows {
+    /// The existing spans and the next form a regular series. At least a chunk of padding
+    /// separates rows, so their rounded chunk ranges cannot overlap, even at a partial pitch.
+    fn of(spans: &[Range<usize>], next: &Range<usize>) -> Option<Self> {
+        let previous = spans.last()?;
+        // Promote only a row that would overflow the table. A row touching the previous
+        // one's final chunk still coalesces without needing another slot.
+        if previous.end.div_ceil(CHUNK) >= next.start / CHUNK {
+            return None;
+        }
+        let pitch = next.start.checked_sub(previous.start)?;
+        if pitch.checked_sub(next.len())? < CHUNK {
+            return None;
+        }
+        let mut at = next.start;
+        for span in spans.iter().rev() {
+            at = at.checked_sub(pitch)?;
+            if span.start != at || span.len() != next.len() {
+                return None;
+            }
+        }
+        Some(Self {
+            first: u32::try_from(spans.first()?.start).ok()?,
+            width: u32::try_from(next.len()).ok()?,
+            pitch: u32::try_from(pitch).ok()?,
+            last: u32::try_from(next.start).ok()?,
+        })
+    }
+
+    /// Appending one row costs one check, regardless of how many are already recorded.
+    fn push(&mut self, range: &Range<usize>) -> bool {
+        let Some(next) = self.last.checked_add(self.pitch) else {
+            return false;
+        };
+        if range.len() != self.width.to_usize() || range.start != next.to_usize() {
+            return false;
+        }
+        self.last = next;
+        true
+    }
+}
 
 /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -928,6 +1016,8 @@ enum Ranges {
     /// Byte spans in the copy, by start, separated by at least one untouched chunk.
     /// A span may include padding within its chunks.
     Known(Vec<Range<usize>>),
+    /// More than [`MAX_RANGES`] disjoint rows, for a read only.
+    Rows(ReadRows),
     /// Every byte of the copy: a use that names no range (the module's docs, "Synced for the
     /// command buffers that use it"), or a range apart from [`MAX_RANGES`] others.
     All,
@@ -942,10 +1032,29 @@ impl Ranges {
         matches!(self, Self::Known(ranges) if ranges.is_empty())
     }
 
+    /// A read of a mutable read-only import can keep exact rows past the ordinary bound.
+    /// Only the transition out of the full small table inspects earlier rows.
+    fn add_read_only(&mut self, bytes: Range<usize>) {
+        if let Self::Known(spans) = self
+            && spans.len() == MAX_RANGES
+            && let Some(rows) = ReadRows::of(spans, &bytes)
+        {
+            *self = Self::Rows(rows);
+            return;
+        }
+        self.add(bytes);
+    }
+
     /// Adds a nonempty range. Syncs visit whole chunks, so two ranges cost one slot
     /// unless a whole untouched chunk lies between them. Keep the byte offsets for
     /// the ranges a refused commit gives back to a Managed buffer ([`Taken::give_back`]).
     fn add(&mut self, bytes: Range<usize>) {
+        if let Self::Rows(rows) = self {
+            if !rows.push(&bytes) {
+                *self = Self::All;
+            }
+            return;
+        }
         let Self::Known(ranges) = self else { return };
         let start = bytes.start / CHUNK;
         let past = bytes.end.div_ceil(CHUNK);
@@ -971,12 +1080,25 @@ impl Ranges {
         other: &'a Self,
         len: usize,
     ) -> impl Iterator<Item = Range<usize>> + 'a {
-        let (mut first, mut second, mut whole) = match (self, other) {
-            (Self::Known(first), Self::Known(second)) => (&first[..], &second[..], None),
-            _ => (&[][..], &[][..], Some(0..len / CHUNK)),
+        let (mut first, mut second, mut whole, stride) = match (self, other) {
+            (Self::Rows(rows), Self::Known(writes)) if writes.is_empty() => {
+                (&[][..], &[][..], None, Some(rows))
+            }
+            (Self::Known(first), Self::Known(second)) => (&first[..], &second[..], None, None),
+            _ => (&[][..], &[][..], Some(0..len / CHUNK), None),
         };
-        let mut end = 0;
+        // The same cursor is the next row's byte offset or the previous run's end
+        // in chunks. Even the last row plus its pitch fits usize on our 64-bit targets.
+        let mut end = stride.map_or(0, |rows| rows.first.to_usize());
         std::iter::from_fn(move || {
+            if let Some(rows) = stride {
+                let at = end;
+                if at > rows.last.to_usize() {
+                    return None;
+                }
+                end += rows.pitch.to_usize();
+                return Some(at / CHUNK..(at + rows.width.to_usize()).div_ceil(CHUNK));
+            }
             if whole.is_some() {
                 return whole.take();
             }
@@ -1096,7 +1218,11 @@ impl Used {
                 }
                 let bytes = CopyUse::within(copied, offset, &bytes);
                 if !bytes.is_empty() {
-                    used.add(bytes);
+                    if !writes && copied.kind == Kind::Drops {
+                        used.add_read_only(bytes);
+                    } else {
+                        used.add(bytes);
+                    }
                 }
             }
         });
@@ -1426,6 +1552,10 @@ fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
         };
         let copied_in = u.copied.copy_in_use(chunks, writes);
         tally.note(&u.copied, copied_in, (&clock, at));
+        if matches!(u.reads, Ranges::Rows(_)) && copied_in.1 < u.copied.len.to_u64() {
+            let kept = u.copied.len.to_u64() - copied_in.1;
+            crate::answer::count_measure_by(ROWS_SAVED_BYTES_CODE, kept);
+        }
     }
     tally.count(commit);
     synced(&IN_BYTES, tally.written, &clock, began);
@@ -1902,6 +2032,11 @@ impl Copied {
         self.block.as_ref()
     }
 
+    /// A read-only mapping whose underlying bytes the guest can still change.
+    pub(super) fn rereads_pages(&self) -> bool {
+        self.kind == Kind::Drops
+    }
+
     /// The bytes its base holds, its chunks' ([`BASE_MOST_KIB_CODE`]).
     #[cfg(test)]
     fn base_bytes(&self) -> u64 {
@@ -2019,17 +2154,20 @@ impl Copied {
             // Snapshot `home` once into our local stack buffer so every comparison and store below
             // operates on immutable local bytes with zero concurrent writers. This avoids the
             // second 4 KiB stack copy (`agreed`) when a chunk has no base (>96% of live bytes) and
-            // lets `first_diff_words` run strictly race-free 128-bit NEON on quiescent memory.
+            // lets `first_diff_block` compare memory no one writes meanwhile.
             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
             unsafe { read_chunk(self.home.chunk_ptr(chunk), &mut now) };
             let given = base.is_given(chunk);
             let need_base = !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
             if let Some(was) = base.of(chunk) {
-                // SAFETY: `now` and `was` are both `CHUNK`-byte 8-aligned quiescent slices.
-                if let Some(start) = unsafe {
-                    first_diff_words(now.as_ptr().cast::<u8>(), was.as_ptr().cast::<u8>())
-                } {
-                    for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate().skip(start) {
+                let mut from = 0;
+                // SAFETY: `now` and `was` are `CHUNK` bytes each, 8-aligned, written by no one else.
+                while let Some(block) =
+                    unsafe { first_diff_block(now.as_ptr().cast(), was.as_ptr().cast(), from) }
+                {
+                    from = block + BLOCK;
+                    let words = now.iter().zip(was.iter_mut()).enumerate();
+                    for (i, (word, was)) in words.skip(block / 8).take(BLOCK / 8) {
                         if word != was {
                             // SAFETY: the word lies in the copy's first bytes, 8-aligned.
                             let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
@@ -2040,18 +2178,26 @@ impl Copied {
                     }
                 }
             } else {
-                // SAFETY: `copy_at` lies in the copy's first bytes, 8-aligned and quiescent for
-                // chunks with no base (no in-flight GPU writer targets this chunk).
+                // SAFETY: `copy_at` lies in the copy's first bytes, 8-aligned.
                 let copy_at = unsafe { self.copy.as_ptr().add(at) };
-                // SAFETY: `now` is local and `copy_at` is quiescent, both `CHUNK`-byte 8-aligned.
-                if let Some(start) = unsafe { first_diff_words(now.as_ptr().cast::<u8>(), copy_at) }
+                let mut from = 0;
+                // SAFETY: `now` is `CHUNK` bytes, 8-aligned, and so is the chunk at `copy_at`, which
+                // no one writes meanwhile: a use that can write it gives it its base first, under
+                // the lock held here ("The base").
+                while let Some(block) =
+                    unsafe { first_diff_block(now.as_ptr().cast(), copy_at, from) }
                 {
-                    for (i, &word) in now.iter().enumerate().skip(start) {
+                    from = block + BLOCK;
+                    for (i, &word) in now.iter().enumerate().skip(block / 8).take(BLOCK / 8) {
                         // SAFETY: `8 * i` lies within the chunk in `self.copy`, 8-aligned.
-                        let was = unsafe { copy_at.add(8 * i).cast::<u64>().read() };
+                        let to = unsafe { copy_at.add(8 * i).cast::<u64>() };
+                        // SAFETY: as above.
+                        let was = unsafe { to.read() };
                         if word != was {
+                            // The whole word, as the copy holds no byte of the GPU's to keep here.
                             // SAFETY: as above.
-                            written += unsafe { store(copy_at.add(8 * i), word, was, None) };
+                            unsafe { to.write(word) };
+                            written += changed_bytes(word ^ was);
                         }
                     }
                 }
@@ -2156,23 +2302,26 @@ impl Copied {
             };
             scanned += CHUNK.to_u64();
             let at = chunk * CHUNK;
-            // Fast path: scan `copy` against `was` in 4-word (32-byte) branchless blocks so
-            // unchanged chunks skip `home` entirely with zero 4 KiB stack copies.
+            // Fast path: scan `copy` against `was` in 64-byte blocks, so a block that agrees skips
+            // `read_word` and `home` entirely with no 4 KiB stack copy.
             // SAFETY: `at` lies in `self.copy`, 8-byte aligned and readable (`new`'s contract).
             let copy_at = unsafe { self.copy.as_ptr().add(at) };
+            let mut from = 0;
             // SAFETY: `copy_at` is the chunk's `CHUNK` bytes in the copy, 8-aligned and readable
             // until the copy goes (`new`'s contract), and `was` its base, which no one else
             // writes while the base's lock is held. The copy is not quiescent here: work still in
             // flight that can write it, another command buffer's, and a CPU write through rt
             // (`before_cpu_write`), which takes no lock of the copy's, may write it as the scan
-            // reads it. The scan answers only where the words below are compared from, and each
-            // is read again there (`read_word`): a word no one writes meanwhile reads the same in
-            // both, and a word a write races that the scan misses stays in the copy unlike its
-            // base, so a later merge back of the chunk, at the completion of the work that wrote
-            // it or of the next that can write it, writes it into the pages, as it would a write
-            // that landed just after this merge.
-            if let Some(start) = unsafe { first_diff_words(copy_at, was.as_ptr().cast::<u8>()) } {
-                for (i, was) in was.iter_mut().enumerate().skip(start) {
+            // reads it. The scan answers only which 64-byte blocks differ, and each word in a
+            // differing block is read again with `read_word`: a word no one writes meanwhile reads
+            // the same in both, and a word a write races that the scan misses stays in the copy
+            // unlike its base, so a later merge back of the chunk, at the completion of the work
+            // that wrote it or of the next that can write it, writes it into the pages, as it
+            // would a write that landed just after this merge.
+            while let Some(block) = unsafe { first_diff_block(copy_at, was.as_ptr().cast(), from) }
+            {
+                from = block + BLOCK;
+                for (i, was) in was.iter_mut().enumerate().skip(block / 8).take(BLOCK / 8) {
                     // SAFETY: `8 * i` lies within the chunk in `self.copy`.
                     let gpu = unsafe { read_word(copy_at.add(8 * i)) };
                     if gpu != *was {
@@ -2253,40 +2402,49 @@ unsafe fn read_word(from: *const u8) -> u64 {
     }
 }
 
-/// Scans two `CHUNK`-byte 8-aligned regions in 4-word (32-byte) branchless blocks, returning the
-/// first word index whose block differs, or `None` if all `WORDS` match. Its reads are plain
-/// `u64` loads, which LLVM auto-vectorizes into 128-bit ARM64 NEON (`ldp q, q` + `cmeq`;
-/// verified with `rustc 1.100.1 -C opt-level=3 -C target-cpu=cortex-a720`). A commit's copy in
+/// Whether the 64 bytes ([`BLOCK`]) at `a` and at `b` agree, by plain `u64` loads with no branch
+/// between them, which LLVM compiles to vector compares on x86-64 and arm64. Written by hand in
+/// NEON it was no faster on an M3 Max; written with iterators (`step_by`, `fold`) it was slower
+/// than the scan of 32-byte blocks before it, there and on a Ryzen 7 7840HS.
+///
+/// # Safety
+///
+/// `a` and `b` are 8-byte aligned and each points to `BLOCK` readable bytes.
+#[inline]
+unsafe fn block_agrees(a: *const u8, b: *const u8) -> bool {
+    let mut differ = 0_u64;
+    for i in 0..BLOCK / 8 {
+        // SAFETY: the caller's; word `i` lies in the block.
+        unsafe {
+            differ |= a.add(8 * i).cast::<u64>().read() ^ b.add(8 * i).cast::<u64>().read();
+        }
+    }
+    differ == 0
+}
+
+/// The first 64-byte block ([`BLOCK`]), by its first byte, from the block at `from` on, in which
+/// the chunks at `a` and `b` differ; `None` where they agree from there on. A commit's copy in
 /// passes memory no one else writes as it reads it: a local snapshot of the pages, the base under
 /// its lock, or a chunk of the copy with no base, which no work has written ("The base"). A
-/// completion's merge back passes a chunk of the copy that work still in flight and rt's CPU
-/// writes may write as it reads it (`Copied::merge_back`), where the answer only says where its
-/// words are compared from, each read again.
+/// completion's merge back passes a chunk of the copy that work still in flight and rt's CPU writes
+/// may write as it reads it (`Copied::merge_back`), where the answer only says which block's words
+/// are compared, each read again.
 ///
 /// # Safety
 ///
 /// `a` and `b` are 8-byte aligned and each points to `CHUNK` readable bytes. Where either may be
-/// written while this runs, the answer may miss a word being written: the caller reads each word
-/// from the answer on again, and leaves a word it missed to a later compare.
+/// written while this runs, the answer may miss a word being written: the caller reads each word of
+/// the block again, and leaves a word it missed to a later compare.
 #[inline]
-unsafe fn first_diff_words(a: *const u8, b: *const u8) -> Option<usize> {
-    debug_assert!(WORDS.is_multiple_of(4));
-    let mut i = 0;
-    while i < WORDS {
-        // SAFETY: `i + 3 < WORDS` and both pointers span `CHUNK` 8-aligned readable bytes.
-        let diff = unsafe {
-            (a.add(8 * i).cast::<u64>().read() ^ b.add(8 * i).cast::<u64>().read())
-                | (a.add(8 * (i + 1)).cast::<u64>().read()
-                    ^ b.add(8 * (i + 1)).cast::<u64>().read())
-                | (a.add(8 * (i + 2)).cast::<u64>().read()
-                    ^ b.add(8 * (i + 2)).cast::<u64>().read())
-                | (a.add(8 * (i + 3)).cast::<u64>().read()
-                    ^ b.add(8 * (i + 3)).cast::<u64>().read())
-        };
-        if diff != 0 {
-            return Some(i);
+unsafe fn first_diff_block(a: *const u8, b: *const u8, mut from: usize) -> Option<usize> {
+    const { assert!(CHUNK.is_multiple_of(BLOCK) && BLOCK.is_multiple_of(8)) };
+    debug_assert!(from.is_multiple_of(BLOCK));
+    while from < CHUNK {
+        // SAFETY: the block at `from` lies in the chunk at each.
+        if !unsafe { block_agrees(a.add(from), b.add(from)) } {
+            return Some(from);
         }
-        i += 4;
+        from += BLOCK;
     }
     None
 }
@@ -2328,6 +2486,18 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// How many of `differ`'s bytes are not 0: the bytes in which two words differ, of their
+/// exclusive or.
+#[inline]
+fn changed_bytes(differ: u64) -> u64 {
+    // Each byte's bits joined into its lowest; the bits that cross into a byte from the next one
+    // up land above the ones joined.
+    let joined = differ | (differ >> 4);
+    let joined = joined | (joined >> 2);
+    let joined = joined | (joined >> 1);
+    u64::from((joined & 0x0101_0101_0101_0101).count_ones())
+}
+
 /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
 /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
 /// byte by byte. The bytes written.
@@ -2335,20 +2505,32 @@ thread_local! {
 /// # Safety
 ///
 /// `to` is 8 writable bytes, 8-aligned.
+#[inline]
 unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
-    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
-    let o = other.map(u64::to_ne_bytes);
-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
-    if (0..8).all(&writes) {
+    let differ = new ^ was;
+    if differ == 0 {
+        return 0;
+    }
+    // Whether no byte of `differ` is 0: a byte's lower 7 bits and 0x7f carry into its highest where
+    // one of them is set, and never past it.
+    let every_byte = (((differ & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)
+        | differ)
+        & 0x8080_8080_8080_8080)
+        == 0x8080_8080_8080_8080;
+    if every_byte && other.is_none_or(|o| o == was) {
         // SAFETY: the caller's.
         unsafe { to.cast::<u64>().write(new) };
         return 8;
     }
+    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+    let o = other.map(u64::to_ne_bytes);
     let mut written = 0;
-    for j in (0..8).filter(|&j| writes(j)) {
-        // SAFETY: the caller's; `j` is below 8.
-        unsafe { to.add(j).write(n[j]) };
-        written += 1;
+    for j in 0..8 {
+        if n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]) {
+            // SAFETY: the caller's; `j` is below 8.
+            unsafe { to.add(j).write(n[j]) };
+            written += 1;
+        }
     }
     written
 }
@@ -2457,6 +2639,141 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2..4, 6..8]
         );
+        Ok(())
+    }
+
+    /// Ordinary reads and writes keep their original footprint. A row start outside
+    /// the compact representation, on promotion or on append, cannot wrap around.
+    #[test]
+    fn strided_reads_fit_the_original_table_and_decline_large_offsets() {
+        assert_eq!(size_of::<Ranges>(), size_of::<Option<Vec<Range<usize>>>>());
+        let pitch = 4 * CHUNK;
+        let limit = u32::MAX.to_usize() + 1;
+        for rows_to_limit in [MAX_RANGES, MAX_RANGES + 1] {
+            let mut ranges = Ranges::EMPTY;
+            let first = limit - rows_to_limit * pitch;
+            for i in 0..rows_to_limit {
+                let at = first + i * pitch;
+                ranges.add_read_only(at..at + 256);
+            }
+            assert_ne!(ranges, Ranges::All);
+            ranges.add_read_only(limit..limit + 256);
+            assert_eq!(ranges, Ranges::All);
+        }
+    }
+
+    /// A 17th sparse row no longer expands a read of a dropping copy to the entire block.
+    /// Chunk rounding follows the true pitch and buffer offset. A byte in a gap is copied
+    /// when a subsequent command buffer reads that gap. Writers still require a full restore.
+    #[test]
+    fn strided_dropping_reads_keep_rows_and_put_back_whole_after_a_write()
+    -> Result<(), &'static str> {
+        let n = 270;
+        let mut pages = chunks(n);
+        let len = n * CHUNK;
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Drops) }.ok_or("copy")?);
+        let used = Used::default();
+        let rows = |height: usize, pitch: usize| {
+            (0..height).map(move |i| (i * pitch).to_u64()..(i * pitch + 512).to_u64())
+        };
+        let at = CHUNK - 256;
+        for height in [16, 17, 64] {
+            for pitch in [4 * CHUNK, 4 * CHUNK - 1024] {
+                used.add_ranges(&copied, false, at.to_u64(), rows(height, pitch));
+                let uses = used.take();
+                assert_eq!(
+                    matches!(uses[0].reads, Ranges::Rows(_)),
+                    height > MAX_RANGES
+                );
+                let actual: Vec<_> = uses[0]
+                    .reads
+                    .chunks(&uses[0].writes, len)
+                    .flatten()
+                    .collect();
+                let expected: Vec<_> = (0..height)
+                    .flat_map(|i| {
+                        let first = at + i * pitch;
+                        first / CHUNK..(first + 512).div_ceil(CHUNK)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+        // SAFETY: a word in a gap and one on the far side of the last row's boundary.
+        let gap = 2 * CHUNK + 32;
+        let last = 253 * CHUNK + 17;
+        unsafe {
+            home.as_ptr().add(gap).write(11);
+            home.as_ptr().add(last).write(22);
+        }
+        used.add_ranges(&copied, false, at.to_u64(), rows(64, 4 * CHUNK));
+        copy_in(&used.take()).map_err(|_| "read")?;
+        let staged = bytes(copied.copy, len);
+        assert_eq!((staged[gap], staged[last]), (0, 22));
+        used.add_ranges(&copied, false, gap.to_u64(), rows(17, 4 * CHUNK));
+        copy_in(&used.take()).map_err(|_| "second read")?;
+        assert_eq!(bytes(copied.copy, len)[gap], 11);
+        used.add_ranges(&copied, false, 0, rows(17, 4 * CHUNK));
+        used.add_ranges(&copied, true, 0, std::iter::once(0..1));
+        let uses = used.take();
+        let flight = InFlightDrops::new(&uses);
+        copy_in(&uses).map_err(|_| "write")?;
+        // SAFETY: simulate a GPU write outside the next read.
+        unsafe { copied.copy.as_ptr().add(gap).write(99) };
+        drop(flight);
+        used.add_ranges(&copied, false, 0, rows(17, 4 * CHUNK));
+        copy_in(&used.take()).map_err(|_| "restore")?;
+        assert_eq!(bytes(copied.copy, len)[gap], 11);
+        assert_eq!(bytes(home, len)[gap], 11);
+        Ok(())
+    }
+
+    /// An irregular row or another use outside the series conservatively takes the whole
+    /// copy. Neither writes nor copies that merge GPU writes adopt a series.
+    #[test]
+    fn strided_reads_keep_the_fallback_for_aliases_and_writable_pages() -> Result<(), &'static str>
+    {
+        let mut pages = chunks(128);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        let len = 128 * CHUNK;
+        let rows = || {
+            (0..=MAX_RANGES).map(|i| {
+                let at = (4 * i * CHUNK).to_u64();
+                at..at + 256
+            })
+        };
+        let used = Used::default();
+        for (kind, writes) in [
+            (Kind::Drops, false),
+            (Kind::Drops, true),
+            (Kind::Merges, false),
+        ] {
+            // SAFETY: the pages outlive every copy.
+            let copied = Arc::new(unsafe { copy_of(home, len, kind) }.ok_or("copy")?);
+            used.add_ranges(&copied, writes, 0, rows());
+            let uses = used.take();
+            let ranges = if writes {
+                &uses[0].writes
+            } else {
+                &uses[0].reads
+            };
+            if writes || kind == Kind::Merges {
+                assert_eq!(*ranges, Ranges::All);
+                continue;
+            }
+            assert!(matches!(ranges, Ranges::Rows(_)));
+            let mut irregular = ranges.clone();
+            irregular.add_read_only(1..2);
+            assert_eq!(irregular, Ranges::All);
+            let mut other = Ranges::EMPTY;
+            other.add(3 * CHUNK..4 * CHUNK);
+            assert_eq!(ranges.chunks(&other, len).flatten().count(), len / CHUNK);
+            used.add_ranges(&copied, false, 0, rows());
+            used.add(Some(&copied), false);
+            assert_eq!(used.take()[0].reads, Ranges::All);
+        }
         Ok(())
     }
 
@@ -2713,7 +3030,7 @@ mod tests {
     }
 
     /// A chunk's compare finds a difference in its first word alone and in its last word alone,
-    /// the two ends of its 4-word blocks (`first_diff_words`), and none in a chunk that agrees: a
+    /// the two ends of its 64-byte blocks (`first_diff_block`), and none in a chunk that agrees: a
     /// completion's merge back and a commit's copy in each write the one byte that differs, and
     /// nothing where none does.
     #[test]
@@ -2721,14 +3038,14 @@ mod tests {
         let (same, mut other) = (chunks(1), chunks(1));
         let first = |a: &[u64], b: &[u64]| {
             // SAFETY: each is a chunk of the test's own, 8-aligned, written by no one meanwhile.
-            unsafe { first_diff_words(a.as_ptr().cast(), b.as_ptr().cast()) }
+            unsafe { first_diff_block(a.as_ptr().cast(), b.as_ptr().cast(), 0) }
         };
         assert_eq!(first(&same, &other), None, "no difference");
         other[0] = 1;
         assert_eq!(first(&same, &other), Some(0), "the first word");
         other[0] = 0;
         other[WORDS - 1] = 1 << 63;
-        assert_eq!(first(&same, &other), Some(WORDS - 4), "the last word");
+        assert_eq!(first(&same, &other), Some(CHUNK - BLOCK), "the last word");
 
         let mut pages = chunks(1);
         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("the pages")?;
@@ -3232,6 +3549,81 @@ mod tests {
         let mut kept = new.to_ne_bytes();
         kept[3] = 0x09;
         assert_eq!(word[0], u64::from_ne_bytes(kept));
+    }
+
+    /// A store answers and leaves what a loop over the bytes does, for each set of a word's bytes
+    /// changed, by a bit of each byte at a time and by all, with the other side's word as it was,
+    /// and changed in one of the bytes or in all; and so does the count of the bytes changed.
+    #[test]
+    fn a_store_does_what_a_loop_over_the_bytes_does() {
+        let was = 0x0180_7fff_00a5_4210_u64;
+        let bits = (0..8).map(|bit| 1_u8 << bit).chain([0xff]);
+        for (set, bits) in (0..256_u32).flat_map(|set| bits.clone().map(move |bits| (set, bits))) {
+            let within = |j: usize| set >> j & 1 == 1;
+            let differ = u64::from_ne_bytes(std::array::from_fn(|j| match within(j) {
+                true => bits,
+                false => 0,
+            }));
+            assert_eq!(
+                changed_bytes(differ),
+                u64::from(set.count_ones()),
+                "{differ:#x}"
+            );
+            let new = was ^ differ;
+            let one = |j: usize| was ^ (0x10 << (8 * j));
+            let others = (0..8).map(one).chain([was, !was]).map(Some);
+            for other in others.chain([None]) {
+                let mut word = [other.unwrap_or(was)];
+                let mut expected = word[0].to_ne_bytes();
+                let mut count = 0;
+                for (j, byte) in expected.iter_mut().enumerate() {
+                    if within(j) && *byte == was.to_ne_bytes()[j] {
+                        *byte = new.to_ne_bytes()[j];
+                        count += 1;
+                    }
+                }
+                // SAFETY: the word's 8 bytes, 8-aligned.
+                let written = unsafe { store(word.as_mut_ptr().cast(), new, was, other) };
+                let answer = (word[0].to_ne_bytes(), written);
+                assert_eq!(answer, (expected, count), "{new:#x} over {other:x?}");
+            }
+        }
+    }
+
+    /// A chunk whose changed words lie in blocks apart, the first and the last among them, has each
+    /// written, and no other counted: by a merge back, and by a copy in of a chunk with a base and
+    /// of one with none.
+    #[test]
+    fn each_changed_block_of_a_chunk_is_synced() -> Result<(), &'static str> {
+        let changed = [0, 7, 8, 63, 64, 248, 256, 504, WORDS - 1];
+        let change = |at: NonNull<u8>, byte: u8| {
+            for word in changed {
+                // SAFETY: inside a chunk of the copy's or of the pages', at `at`.
+                unsafe { at.as_ptr().add(8 * word + 3).write(byte) };
+            }
+        };
+        let count = changed.len().to_u64();
+        let mut pages = chunks(1);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("the pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("a copy")?;
+        let all = || std::iter::once(0..1);
+        change(home, 0x11);
+        assert_eq!(copied.copy_in(all()).0, count, "with no base");
+        assert_eq!(bytes(copied.copy, CHUNK), bytes(home, CHUNK));
+        let room = copied.room().map_err(|_| "no memory")?;
+        assert_eq!(copied.copy_in_use(all(), Some((&Ranges::All, room))).0, 0);
+        change(home, 0x22);
+        assert_eq!(copied.copy_in(all()).0, count, "with a base");
+        assert_eq!(bytes(copied.copy, CHUNK), bytes(home, CHUNK));
+        change(copied.copy, 0x33);
+        assert_eq!(copied.merge_back(all()).0, count, "merged back");
+        assert_eq!(bytes(copied.copy, CHUNK), bytes(home, CHUNK));
+        assert_eq!(
+            (copied.copy_in(all()).0, copied.merge_back(all()).0),
+            (0, 0)
+        );
+        Ok(())
     }
 
     /// A length of no whole number of chunks takes no copy, and nor does one past the memory.
@@ -3873,6 +4265,67 @@ mod tests {
         merge_back(&used.take(), false);
         // SAFETY: inside `unch.copy`.
         assert_eq!(unsafe { unch.copy.as_ptr().add(2 * CHUNK).read() }, 0x33);
+        Ok(())
+    }
+
+    /// The CPU and the GPU change different bytes of one word of a chunk with a base: a commit's copy
+    /// in writes the CPU's bytes alone into the copy, whether the GPU's work that wrote there is in
+    /// flight, its command buffer went with no merge back, or its merge back was left at a reset; and
+    /// a merge back writes the GPU's alone into the pages. A store of the whole word would put the
+    /// base's bytes over the other side's.
+    #[test]
+    fn a_word_both_sides_write_keeps_the_bytes_of_each() -> Result<(), &'static str> {
+        let mut pages = chunks(1);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("the pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("a copy")?);
+        // A command buffer that can write the copy, or only reads it, counted and copied in as at
+        // its commit.
+        let commit = |writes: bool| {
+            let used = Used::default();
+            used.add(Some(&copied), writes);
+            let uses = used.take();
+            let tracked = InFlightDrops::new(&uses);
+            copy_in(&uses).expect("bases");
+            (uses, tracked)
+        };
+        // One case a word: the GPU writes byte 0 of it, then the CPU byte 1.
+        let write = |word: usize| {
+            // SAFETY: inside the copy and the pages.
+            unsafe {
+                copied.copy.as_ptr().add(8 * word).write(0xaa);
+                home.as_ptr().add(8 * word + 1).write(0xbb);
+            }
+        };
+        let both = |at: NonNull<u8>, word: usize, why: &str| {
+            // SAFETY: inside the copy and the pages.
+            let held = bytes(unsafe { at.add(8 * word) }, 8);
+            assert_eq!(held, [0xaa, 0xbb, 0, 0, 0, 0, 0, 0], "{why}");
+        };
+        let writer = commit(true);
+        write(0);
+        drop(commit(false));
+        both(copied.copy, 0, "a commit that reads, the writer in flight");
+        write(1);
+        drop(commit(true));
+        both(copied.copy, 1, "a commit that writes, the writer in flight");
+        write(2);
+        drop(writer);
+        let (uses, tracked) = commit(true);
+        both(copied.copy, 2, "the writer gone with no merge back");
+        write(3);
+        merge_back(&uses, true);
+        drop(tracked);
+        let (uses, tracked) = commit(true);
+        both(copied.copy, 3, "the writer's merge back left at a reset");
+        write(4);
+        merge_back(&uses, false);
+        drop(tracked);
+        for word in 0..5 {
+            both(home, word, "the pages, merged");
+        }
+        drop(commit(false));
+        assert_eq!(bytes(copied.copy, CHUNK), bytes(home, CHUNK), "they agree");
         Ok(())
     }
 }

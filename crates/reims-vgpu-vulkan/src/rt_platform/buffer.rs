@@ -578,9 +578,13 @@ pub const IMPORTS_TOO_LARGE: &str = "rt-imports-too-large";
 /// per import asked.
 pub const IMPORTS_REFUSED: &str = "rt-imports-refused";
 
-/// The code of an import of the host's memory made as a copy of its pages (the module's docs, "A
-/// copy at the refusal point"), counted per import, each counted as [`IMPORTS_TOO_LARGE`] or
-/// [`IMPORTS_REFUSED`] too.
+/// The code of an import of the host's memory made as a copy of its pages, counted per import made:
+/// of pages whose GPU writes are dropped (the module's docs, "Read-only memory"), whose pointer rt
+/// is never asked to take, each counted as [`IMPORTS_READ_ONLY`] too; of pages that neither their
+/// pointer nor a dma-buf took ("A copy at the refusal point"), each counted as
+/// [`IMPORTS_TOO_LARGE`] or [`IMPORTS_REFUSED`] too; and of pages whose import an earlier process
+/// held as a copy, taken again as one. What the copies' syncs cost is counted apart
+/// ([`super::copied::BYTES_CODES`], [`super::copied::NS_CODES`]).
 pub const IMPORTS_COPIED: &str = "rt-imports-copied";
 
 /// The code of an import of non-contiguous guest RAM runs made directly as a copy without
@@ -2193,7 +2197,9 @@ fn by_pointer(
     // Windows' kernel writes the first byte of each page back as it found it, so the guest, whose
     // memory it may be, is held meanwhile. Where it cannot be, the pages go to rt as a copy.
     #[cfg(windows)]
-    let guest = match crate::guest_hold::hold_over_import(len) {
+    // SAFETY: the creators' `HostRange` contracts keep the bytes mapped and readable until their
+    // deallocator runs, which no path here has let run yet.
+    let guest = match unsafe { crate::guest_hold::hold_over_import(at, len) } {
         Ok(guest) => guest,
         Err(why) => {
             let how = (Kind::Merges, None);
@@ -3007,8 +3013,8 @@ fn copied(
             counted!(
                 info, IMPORTS_COPIED, target: TARGET,
                 "{sel}: the pages of a no-copy buffer or heap were imported as a copy ({why}), \
-                 synced at each commit and completion; each such import is counted from here \
-                 ({IMPORTS_COPIED})"
+                 synced at each commit and completion that uses them; each such import is counted \
+                 from here ({IMPORTS_COPIED})"
             );
             Some((block, 0))
         }
@@ -3852,6 +3858,17 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// until rt takes that mapping), and one in a copy's block the pages it copies.
     fn contents(&self) -> HostPtr {
         self.host_contents()
+    }
+
+    /// Of a buffer rt maps the bytes of, a touch of each stretch the kernel maps at once
+    /// (`crate::os`'s `fault_in`), on Linux. Of any other, nothing.
+    #[cfg(target_os = "linux")]
+    fn map_pages(&self) {
+        let rt = self.rt.get();
+        if let Some((first, rt)) = rt.and_then(|rt| Some((rt.contents()?, rt))) {
+            // SAFETY: rt keeps the buffer's bytes mapped while the buffer lives.
+            unsafe { crate::os::fault_in(first, rt.length()) };
+        }
     }
 
     /// Of a Managed buffer, rt's, which copies the range into its device copy at the next commit,
@@ -5418,6 +5435,67 @@ mod tests {
         assert_eq!(taken(), [false], "a heap's own block");
         assert!(!refuses(heap.id, 0, 0x1000), "a heap's own block");
         assert!(known.forget(guest.id).is_some());
+    }
+
+    /// On the GPU the test holds: once the wait for ready Shared memory ends, rt holds a unit of 16
+    /// MiB no block lies in, though the takes ahead of it left none, so the next take makes nothing
+    #[test]
+    fn shared_memory_is_ready_after_the_wait_for_it_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let unit = rt::MemoryClass::Shared.block_len();
+        let scratch = || (device.new_scratch_buffer_of_length(unit, 0)).expect("a scratch buffer");
+        let taken: Vec<_> = (0..4).map(|_| scratch()).collect();
+        assert!(device.wait_shared_ready(std::time::Duration::from_secs(10)));
+        assert!(device.rt().counters().gauges().shared_idle_bytes >= unit);
+        let made = pool_allocations_here();
+        let next = scratch();
+        assert_eq!(pool_allocations_here(), made, "the next take makes nothing");
+        drop((taken, next));
+    }
+
+    /// Once its pages are mapped, a write to each page of a scratch buffer waits for nothing: on the
+    /// GPU the test holds, in 16 MiB nobody touched, it faults on fewer than one page in 64, where a
+    /// driver that maps 16 at a fault takes one in 16. Such a fault beside a make of the driver's can
+    /// hold every vCPU (`os/linux/first_touch.rs`). No claim for a CPU device, whose memory is the
+    /// process's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scratch_buffer_s_mapped_pages_take_writes_without_a_fault_on_vulkan() {
+        const PAGE: usize = 4 << 10;
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let raw = device.rt().raw();
+        // SAFETY: the instance and physical device are rt's, read only, while the device lives.
+        let properties =
+            unsafe { (raw.instance).get_physical_device_properties(raw.physical_device) };
+        if properties.device_type == ash::vk::PhysicalDeviceType::CPU {
+            return;
+        }
+        let faults = || {
+            // SAFETY: `rusage` is plain numbers, all zeros valid, and the call fills it.
+            unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut usage), 0);
+                usage.ru_minflt + usage.ru_majflt
+            }
+        };
+        let len = rt::MemoryClass::Shared.block_len();
+        let piece = (device.new_scratch_buffer_of_length(len, 0)).expect("a scratch buffer");
+        piece.map_pages();
+        let first = piece.contents().as_ptr::<u8>();
+        assert!(!first.is_null());
+        let before = faults();
+        for at in (0..len.to_usize()).step_by(PAGE) {
+            // SAFETY: a byte of the buffer, which nothing else uses.
+            unsafe { first.add(at).write_volatile(1) };
+        }
+        let took = faults() - before;
+        let pages = len.to_usize() / PAGE;
+        assert!(
+            took < i64::try_from(pages / 64).unwrap(),
+            "{took} faults over {pages} pages"
+        );
     }
 
     /// On the GPU the test holds: a scratch buffer is a Shared buffer of the length asked,
@@ -8261,7 +8339,9 @@ mod tests {
     /// counted at the pass, as the 5300M and the UHD 630 answer.
     #[test]
     fn read_only_copies_drop_the_gpu_s_writes_on_vulkan() {
-        use super::super::copied::{BYTES_CODES, COMMITS_CODES, STORE_OUTS_CODE};
+        use super::super::copied::{
+            BYTES_CODES, COMMITS_CODES, MADE_READ_ONLY_CODE, STORE_OUTS_CODE,
+        };
         use crate::core::num::ToUsize as _;
         use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
         use crate::core::platform::types::{ClearColor, CommandBufferStatus, NsRange};
@@ -8280,6 +8360,8 @@ mod tests {
         unsafe { memory.write_bytes(0x11, (2 * page).to_usize()) };
         let in_place = counted(READ_ONLY_CODE);
         let copies = (counted(IMPORTS_READ_ONLY), counted(IMPORTS_COPIED));
+        let refused = counted(IMPORTS_REFUSED);
+        let mutable = counted(MADE_READ_ONLY_CODE);
         let freed = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&freed);
         // SAFETY: the memory stays allocated until the deallocator ran (below).
@@ -8299,6 +8381,8 @@ mod tests {
         assert_eq!(counted(READ_ONLY_CODE), in_place, "none in place");
         let copies_now = (counted(IMPORTS_READ_ONLY), counted(IMPORTS_COPIED));
         assert_eq!(copies_now, (copies.0 + 1, copies.1 + 1));
+        assert_eq!(counted(IMPORTS_REFUSED), refused, "no pointer was offered");
+        assert_eq!(counted(MADE_READ_ONLY_CODE), mutable + 1);
 
         // A fill of its first 64 bytes and a copy of 0x77s into the next 64: both dropped.
         let queue = device.new_command_queue().expect("a command queue");
@@ -9323,6 +9407,117 @@ mod tests {
         Ok(())
     }
 
+    /// A no-copy buffer read as widely spaced rows. Four commits read 16 or more rows,
+    /// the last two crossing a 4 KiB boundary. A GPU write between them must be discarded
+    /// across the entire copy at the next read, including bytes outside those rows.
+    #[test]
+    fn sparse_read_only_buffer_rows_reach_a_texture_on_vulkan() -> Result<(), &'static str> {
+        use super::super::copied::{BYTES_CODES, CHUNK};
+        use crate::core::num::ToUsize as _;
+        use crate::core::platform::types::{MtlOrigin, MtlSize, NsRange};
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no Vulkan device")?;
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        let len = (256 * CHUNK).to_u64();
+        let (pages, _) = test_pages(&device, len.div_ceil(device.facts().page_size));
+        // SAFETY: test_pages keeps all the requested pages mapped for the process's life.
+        let host = unsafe { HostRange::new(pages, len) };
+        let source = over_host_memory(&device, "test", host, len, READ_ONLY, None, None, None)
+            .map_err(|_| "no read-only copy")?;
+        let copy = HostPtr::from_ptr(source.rt().contents().ok_or("no copy mapping")?.as_ptr());
+        assert_ne!(pages, copy);
+        let descriptor = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 128,
+            height: 64,
+            usage: 1,
+            ..TextureDesc::default()
+        });
+        let texture = device.new_texture(&descriptor).ok_or("no texture")?;
+        let out = device.new_buffer_of_length(64 * 512, 0).ok_or("output")?;
+        let gap = (2 * CHUNK + 64).to_u64();
+        let origin = MtlOrigin::new(0, 0, 0);
+        let pitch = (4 * CHUNK).to_u64();
+        let code = BYTES_CODES[1];
+        // SAFETY: outside the first window's rows, in the next window's first row.
+        unsafe { pages.wrapping_add(gap).as_ptr::<u8>().write_bytes(0x42, 64) };
+        for (i, (start, height)) in [
+            (0, 16),
+            (2 * CHUNK, 17),
+            (CHUNK - 256, 64),
+            (CHUNK - 256, 64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = start.to_u64();
+            let size = MtlSize::new(128, height, 1);
+            let last = offset + (height - 1) * pitch + 511;
+            // SAFETY: the last byte of the last requested row lies inside the host buffer.
+            unsafe {
+                pages
+                    .wrapping_add(last)
+                    .as_ptr::<u8>()
+                    .write(0x70 + u8::try_from(i).unwrap())
+            };
+            let before = counted(code);
+            blit_and_wait(
+                &queue,
+                vec![
+                    BlitCmd::CopyBufferToTexture {
+                        source_buffer: Some(&source),
+                        source_offset: offset,
+                        source_bytes_per_row: pitch,
+                        source_bytes_per_image: 0,
+                        source_size: size,
+                        destination_texture: Some(&texture),
+                        destination_slice: 0,
+                        destination_level: 0,
+                        destination_origin: origin,
+                        options: None,
+                    },
+                    BlitCmd::CopyTextureToBuffer {
+                        source_texture: Some(&texture),
+                        source_slice: 0,
+                        source_level: 0,
+                        source_origin: origin,
+                        source_size: size,
+                        destination_buffer: Some(&out),
+                        destination_offset: 0,
+                        destination_bytes_per_row: 512,
+                        destination_bytes_per_image: 0,
+                        options: None,
+                    },
+                ],
+            );
+            let expected = match i {
+                0 | 1 => height * CHUNK.to_u64(),
+                2 => 2 * height * CHUNK.to_u64(),
+                _ => len,
+            };
+            assert_eq!(counted(code) - before, expected, "bytes copied on turn {i}");
+            let rows: Vec<_> = (0..height)
+                .flat_map(|y| read(pages.wrapping_add(offset + y * pitch), 512))
+                .collect();
+            assert_eq!(read(out.contents(), (512 * height).to_usize()), rows);
+            assert_eq!(read(pages.wrapping_add(gap), 64), [0x42; 64]);
+            let expected_gap = if i == 0 { 0x11 } else { 0x42 };
+            assert_eq!(read(copy.wrapping_add(gap), 64), [expected_gap; 64]);
+            if i == 2 {
+                blit_and_wait(
+                    &queue,
+                    vec![BlitCmd::FillBuffer {
+                        buffer: &source,
+                        range: NsRange::new(gap, 64),
+                        value: 0xaa,
+                    }],
+                );
+                assert_eq!(read(pages.wrapping_add(gap), 64), [0x42; 64]);
+            }
+        }
+        Ok(())
+    }
+
     /// On the GPU the test holds: a copy a compute encoder declares with `useResources:`, as a
     /// shader that reaches it through an argument buffer's address asks, and binds not, is synced
     /// for its command buffer: the CPU's bytes copied in at the commit, and, declared for writing
@@ -9573,6 +9768,141 @@ mod tests {
             "nothing merged back"
         );
         assert_eq!(read(c.copy, 256), [0x22; 256]);
+    }
+
+    /// Only a partial blit of a root texture with its own buffer layout, placed in the
+    /// read-only copy, can narrow the sync. A view and a dead parent keep the broad fallback.
+    #[test]
+    fn partial_texture_readback_scopes_only_a_live_linear_root_on_vulkan()
+    -> Result<(), &'static str> {
+        use super::super::copied::{BYTES_CODES, CHUNK};
+        use crate::core::num::ToUsize as _;
+        use crate::core::platform::resource::Texture as _;
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no device")?;
+        let queue = device.new_command_queue().ok_or("no queue")?;
+        let len = 2_u64 << 20;
+        let (pages, _) = test_pages(&device, len.div_ceil(device.facts().page_size));
+        // SAFETY: the test owns these pages for the rest of the process's life.
+        let host = unsafe { HostRange::new(pages, len) };
+        let source = over_host_memory(&device, "test", host, len, READ_ONLY, None, None, None)
+            .map_err(|_| "source")?;
+        let desc = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 4096,
+            height: 64,
+            usage: 1,
+            ..TextureDesc::default()
+        });
+        let offset = 64_u64 << 10;
+        let pitch = 4 * CHUNK.to_u64();
+        let image = source.new_texture(&desc, offset, pitch).ok_or("texture")?;
+        let placed = source
+            .texture_lies_in_place(&desc, offset, pitch)
+            .ok_or("placement")?;
+        let view = image.new_texture_view(80).ok_or("view")?;
+        let out = device.new_buffer_of_length(64 * pitch, 0).ok_or("output")?;
+        let code = BYTES_CODES[1];
+        let blit = |tex: &RtObj<RtTexture>, full: bool, expected: u64, value: u8| {
+            let (x, y, w, h) = if full {
+                (0, 0, 4096, 64)
+            } else {
+                (960, 8, 128, 17)
+            };
+            let at = offset + y * pitch + 4 * x;
+            let row = w * 4;
+            let last = at + (h - 1) * pitch + row - 1;
+            // SAFETY: the first and last byte of each requested rectangle lie within len.
+            // The next blit starts after the preceding one has completed.
+            unsafe {
+                pages.wrapping_add(at).as_ptr::<u8>().write(value);
+                pages.wrapping_add(last).as_ptr::<u8>().write(value + 1);
+            }
+            let before = counted(code);
+            blit_and_wait(
+                &queue,
+                vec![BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(tex),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(x, y, 0),
+                    source_size: MtlSize::new(w, h, 1),
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: row,
+                    destination_bytes_per_image: 0,
+                    options: None,
+                }],
+            );
+            assert_eq!(counted(code) - before, expected);
+            let expected: Vec<_> = (0..h)
+                .flat_map(|dy| read(pages.wrapping_add(at + pitch * dy), row.to_usize()))
+                .collect();
+            assert_eq!(read(out.contents(), expected.len()), expected);
+        };
+        let whole = 64 * pitch;
+        let narrow = if placed { 34 * CHUNK.to_u64() } else { whole };
+        blit(&image, false, narrow, 0x21);
+        blit(&image, false, narrow, 0x31);
+        // A region copied into an independent private texture, then read back.
+        let temp_desc = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 128,
+            height: 17,
+            usage: 1,
+            resource_options: Some(0x20),
+            ..TextureDesc::default()
+        });
+        let temp = device.new_texture(&temp_desc).ok_or("private image")?;
+        let extent = MtlSize::new(128, 17, 1);
+        let first_byte = offset + 8 * pitch + 4 * 960;
+        // SAFETY: a texel inside the rectangle, after the previous blit completed.
+        unsafe {
+            pages
+                .wrapping_add(first_byte + 12 * pitch + 288)
+                .as_ptr::<u8>()
+                .write(0xfe);
+        }
+        let before = counted(code);
+        blit_and_wait(
+            &queue,
+            vec![
+                BlitCmd::CopyTextureRegion {
+                    source_texture: &image,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(960, 8, 0),
+                    source_size: extent,
+                    destination_texture: &temp,
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: MtlOrigin::default(),
+                },
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(&temp),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::default(),
+                    source_size: extent,
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: 512,
+                    destination_bytes_per_image: 0,
+                    options: None,
+                },
+            ],
+        );
+        assert_eq!(counted(code) - before, narrow);
+        let expected: Vec<_> = (0..17)
+            .flat_map(|dy| read(pages.wrapping_add(first_byte + pitch * dy), 512))
+            .collect();
+        assert_eq!(read(out.contents(), expected.len()), expected);
+        blit(&view, false, whole, 0x41);
+        blit(&image, true, whole, 0x51);
+        drop(source);
+        blit(&image, false, len, 0x61);
+        Ok(())
     }
 
     /// Threads that write pages without a pause, as a guest's vCPUs do, until they are held.

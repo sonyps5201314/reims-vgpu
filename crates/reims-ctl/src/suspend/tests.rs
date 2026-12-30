@@ -434,6 +434,11 @@ fn a_suspend_that_fails_lets_the_guest_run_on() {
             "pre-save for rootstock failed: the monitor's own vCPU has not come to a stop",
             LATE,
         ),
+        (
+            "pre-save for rootstock failed: the VM has only just been started, and can't be saved yet",
+            "t was not suspended, and runs on: it has only just been started. Suspend t again in a \
+             moment",
+        ),
     ];
     for (why, said) in answers {
         let env = Env::new("suspend-fails");
@@ -1064,6 +1069,42 @@ fn a_state_of_another_graphics_driver_is_kept_and_the_ways_on_told() {
     });
     let s = open(&vm).unwrap();
     s.load_on(&mut fake.connect(), &vm, &[&GO]).unwrap();
+}
+
+/// An update of reims-vgpu alone is said to be fine, as the VM keeps the QEMU it ran on, and one of a
+/// whole system to bring a new driver, perhaps; of a package that the system's own command updates,
+/// nothing is said.
+#[test]
+fn what_an_update_of_reims_vgpu_itself_means_is_said() {
+    let fine = ". Updating reims-vgpu itself is fine";
+    let package = |channels: Option<&str>| crate::install::Packaged {
+        update: "sudo pacman -Syu".into(),
+        channels: channels.map(Into::into),
+    };
+    let system = Source::System(package(Some("/c")), "/c".into());
+    assert_eq!(own_update(Some(&Source::Checkout)), fine);
+    assert_eq!(
+        own_update(Some(&system)),
+        ". Here reims-ctl update can bring a new graphics driver too"
+    );
+    assert_eq!(own_update(Some(&Source::Package(package(None)))), "");
+    let env = Env::new("suspend-own-update");
+    let root = env.root.join("reims");
+    for d in ["bin", "qemu"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let version = "reims-vgpu 2026-12-05.c5bc54c\ncommit c5bc54c0\nplatform linux-x86_64\n";
+    std::fs::write(root.join("VERSION"), version).unwrap();
+    let archive = Source::of(&root.join("bin").join("reims-ctl")).unwrap();
+    assert!(matches!(archive, Source::Archive(_)));
+    assert_eq!(own_update(Some(&archive)), fine);
+    let (vm, _, answer) = suspended(&env, "sus-own", json!({ "status": "completed" }));
+    answer.unwrap();
+    let said = before_an_update(&vm);
+    assert!(
+        said.ends_with(&format!("open apps is lost{fine}")),
+        "{said}"
+    );
 }
 
 /// A state the graphics card has no room for now is kept, with the device's words on what to do and
@@ -2126,8 +2167,8 @@ fn an_arm64_vm_s_firmware_is_kept() {
     );
 }
 
-/// An x86-64 VM is suspended with KVM and an arm64 one where QEMU emulates its CPU, both on Linux
-/// alone; what else runs a VM's CPU is refused, in the interface as at the command
+/// An x86-64 VM is suspended with KVM and an arm64 one on an x86-64 host, both on Linux alone; what
+/// else runs a VM's CPU is refused, in the interface as at the command, and no menu has it
 #[test]
 fn what_runs_a_vm_s_cpu_decides_whether_it_is_suspended() {
     use crate::host::{Arch, Os};
@@ -2139,7 +2180,8 @@ fn what_runs_a_vm_s_cpu_decides_whether_it_is_suspended() {
     let pc = on(Os::Linux, Arch::X86_64);
     for vm in [&x86, &arm64] {
         assert_eq!(unsaved_cpu(vm, pc), None);
-        assert_eq!(supported(vm, pc).is_ok(), cfg!(target_os = "linux"));
+        assert!(supported(vm, pc).is_ok());
+        assert!(offered(vm.config.profile, pc));
         assert_eq!(known_refusal(vm, pc, false), None);
     }
     let others = [
@@ -2151,6 +2193,7 @@ fn what_runs_a_vm_s_cpu_decides_whether_it_is_suspended() {
         let told = known_refusal(vm, host, false).unwrap();
         assert!(told.starts_with("t runs ") && told.contains(why), "{told}");
         assert!(supported(vm, host).is_err());
+        assert!(!offered(vm.config.profile, host));
     }
 }
 

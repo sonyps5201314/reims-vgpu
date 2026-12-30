@@ -21,6 +21,7 @@ use std::ffi::CStr;
 pub use clock::WindowsClock;
 pub use lease::{GuestMemoryLease, lease_guest_memory};
 pub use threads::WindowsThreads;
+pub(crate) use threads::name_this_thread;
 pub use vm::WindowsVm;
 
 pub(crate) use app_data::cache_directory;
@@ -30,6 +31,7 @@ pub(crate) use hidden_window::HiddenWindow;
 pub(crate) use thread_times::{thread_cpu_ns, thread_times};
 #[cfg(test)]
 pub(crate) use vm::allocate_aliasable;
+pub(crate) use vm::bring_in;
 #[cfg(test)]
 pub(crate) use vm::section;
 #[cfg(test)]

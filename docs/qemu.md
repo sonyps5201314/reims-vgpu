@@ -15,8 +15,8 @@ builds in an `aarch64-softmmu` build, for Ambrosia, our own arm64
 firmware ("arm64 guests", below). `reims-ctl` makes an arm64 VM by
 restoring macOS from an IPSW onto its disk (`crates/reims-restore`), and
 starts it on `vmapple`: under HVF on an arm64 Mac, under KVM on arm64
-Linux, and on x86-64 Linux and Windows under TCG, or on x86-64 Linux on
-Rootstock where that can run it ("arm64 guests"). `scripts/install-ctl.sh`
+Linux, and on x86-64 Linux and Windows on Rootstock where that can run it,
+or under TCG ("arm64 guests"). `scripts/install-ctl.sh`
 builds the `qemu-system-aarch64` it runs on each of those hosts, beside
 `qemu-system-x86_64` on x86-64 Linux and Windows. Each VM needs one boot
 before it is ready: macOS makes its Data volume at its first boot and
@@ -2294,6 +2294,19 @@ hw/usb/host-libusb.c):
   for libusb and, for the ring, an emulated disk
   (tests/qtest/usb-hcd-xhci-test.c); not with a phone, and the rate of such
   transfers isn't measured. Transfers of up to 4 MiB go as they did.
+- A device is closed only once libusb has given back every transfer of it,
+  however it goes: unplugged, taken out with `device_del`, or as QEMU ends
+  (`usb_host_abort_xfers` in `hw/usb/host-libusb.c`). They are canceled, and
+  QEMU waits for them for a quarter of a second at most. Past that the handle
+  stays open until the last one is done (`usb_host_close_handle`), and QEMU
+  doesn't open that device again before. Until 2026-12-30 the isochronous ones
+  were left in flight, and QEMU could end on a Windows host as a sound card
+  was taken out while it played or recorded: a user reported one such crash.
+  The cause is **read from code**, of QEMU and of libusb 1.0.30, and fits the
+  crash's addresses. A Mac's libusb can do the same; on Linux only the memory
+  of the transfers was lost. **Tested** with a stand-in for libusb
+  (`/xhci/pci/usb-host/iso-close`, `iso-close-late` and `bulk-close-late` in
+  tests/qtest/usb-hcd-xhci-test.c), not with a device pulled out of a host.
 - QEMU takes a device from the host's drivers as it opens it
   (`libusb_detach_kernel_driver`), so a file system the host has mounted from
   a USB stick or disk loses its disk mid-use, with what the host had not
@@ -4168,8 +4181,8 @@ it. Where Ambrosia stops, or the disk keeps no logo, the display shows
 Ambrosia's log instead.
 
 Its accelerator is the host's: `hvf,kernel-irqchip=on` on an arm64 Mac,
-`kvm` on arm64 Linux, `tcg,thread=multi` on x86-64 Windows, and on x86-64
-Linux `rootstock`, or `tcg,thread=multi` where Rootstock can't run the VM.
+`kvm` on arm64 Linux, and on x86-64 Linux and Windows `rootstock`, or
+`tcg,thread=multi` where Rootstock can't run the VM.
 There a start first asks QEMU whether
 [Rootstock](https://github.com/steelbrain/rootstock) can run the macOS on the
 VM's disk on this CPU (`-machine none -accel rootstock,check=26.6.2`, which
@@ -4177,6 +4190,13 @@ answers with a sentence and its exit status: 0 where it can, 1 where it can't, 2
 where nobody has tried that macOS). Where it can, the VM runs on
 `-accel rootstock,store=FILE`, FILE being `translated-code` in the VM's directory,
 and otherwise on TCG, and the start says why (`crates/reims-ctl/src/engine.rs`).
+On Windows Rootstock runs the guest's CPUs on the Windows Hypervisor Platform, and can't
+save a VM. So far it does so on Intel's CPUs alone: nobody has run macOS on it
+on another CPU under Windows yet, so there reims-ctl takes TCG without asking.
+Windows commits the guest's RAM as QEMU starts, and Rootstock's own memory as it
+is used, in pieces of 2 MiB and up to 4 GiB: a VM of 6 GiB with macOS 27.3
+committed 12.4 GiB at most, 8.7 of it in RAM (measured with an earlier QEMU,
+which took more at a time).
 KVM runs the guest on the host's CPU, which needs pointer authentication
 and the Armv8.1 atomics (`paca`, `pacg` and `atomics` in `/proc/cpuinfo`):
 reims-ctl refuses to make or start an arm64 VM on a CPU without them.
@@ -4191,7 +4211,7 @@ asks for 40 bits of guest physical address, which macOS's kernel maps (its `TCR_
 bits, read from xnu's source), or for the host's most where that is fewer; HVF's default is 36, and
 the guest reads the size as its `ID_AA64MMFR0_EL1.PARange`. Under KVM the
 VM has KVM's largest IPA size, and under TCG the `max` CPU's `PARange` is 52
-bits. On Windows an arm64 VM runs under TCG, much slower
+bits. On Windows an arm64 VM under TCG is much slower
 than on an arm64 host. **Unmeasured** by us there: the one run so far is a
 contributor's report (PR 203), macOS 27.2.1 (26B131) restored, finished and
 booted to its desktop with 4 vCPUs on Windows 11, on an Intel Core
@@ -4307,7 +4327,8 @@ faster than a Mac's"). All of macOS then sees 24 MHz. Where the counter runs at
 24 MHz nothing is changed.
 
 **Measured** 2026-12-29 on Rootstock, whose counter can be set to 1 GHz, with
-macOS 14.6.1, 26.6.2 and 27.3; no host that counts at 1 GHz was tried, nor KVM:
+macOS 14.6.1, 26.6.2 and 27.3; we have tried no host that counts at 1 GHz, nor
+KVM:
 
 | | unchanged | with Ambrosia's change |
 |---|---|---|
@@ -4317,6 +4338,27 @@ macOS 14.6.1, 26.6.2 and 27.3; no host that counts at 1 GHz was tried, nor KVM:
 | the clock over 500 s | | 0.33 ppm off the host's counter |
 | 8 threads that read the time for 20 s | | never a step back |
 | a `mach_absolute_time` | 16 to 23 ns without the kernel | 0.2 to 0.4 microseconds |
+
+**Reported** by a user on 2026-12-30 (in issue 426), on an arm64 Linux host that
+is not an M3, under KVM, whose counter runs at 1 GHz, with macOS 27.3.1 and
+Ambrosia 0.1.7, which changed 882 of the kernel's reads and 4 settings of its
+timer:
+- a tone of 20 s lasts 20.02 s, at its pitch and without gaps, and five minutes
+  of sound have no `thread_policy_set failed`;
+- imagent and rapportd are at rest;
+- a job of Swift's delayed by 2 s runs after 2.1 s, the start of its process
+  included;
+- `hw.tbfrequency` is 24000000, and a `mach_absolute_time` takes 0.41
+  microseconds, 0.04 without the change;
+- the kernel no longer panics with "Debugger synch pending", as it did at 1 GHz
+  where the busy host kept a vCPU waiting while `spindump` ran.
+
+That host's own kernel carried a patch for KVM that can scale a guest's counter.
+It was switched off, and Ambrosia found 1 GHz.
+
+**Reported** by another user on the same day (in issue 426), on an M3 with Linux,
+under KVM, with macOS 27.3.1: sound plays, and Activity Monitor
+shows no process that uses too much of the CPU.
 
 What stays as it was:
 - **A program that reads `CNTVCT_EL0` itself** sees the host's 1 GHz, as

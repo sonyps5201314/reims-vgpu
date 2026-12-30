@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -32,7 +34,12 @@ spec.loader.exec_module(land)
 LIBRARY = "crates/reims-vgpu/src/lib.rs"
 CTL = "crates/reims-ctl/src/main.rs"
 WINDOW = "crates/reims-vgpu-window/src/lib.rs"
-CHEAP = ["lints"]
+CHEAP = ["lints", "docs"]
+
+
+def held(machine, lane="early"):
+    """land.hold's value where LANE holds MACHINE for an hour."""
+    return f"{machine} {lane} {(datetime.now().astimezone() + timedelta(hours=1)).isoformat(timespec='seconds')}"
 
 
 class Origin(unittest.TestCase):
@@ -85,7 +92,7 @@ class Origin(unittest.TestCase):
         with open(lock) as f:
             return land.taken(f)
 
-    def land(self, *words, legs=None, windows=lambda *_: 0):
+    def land(self, *words, legs=None, windows=lambda *_: 0, at_rest=lambda *_: 0):
         """The exit code of land.py; self.runs has the legs of each of its rounds, self.said what it printed. LEGS
         stands in for each leg instead, where a test is about which of them a round runs."""
         self.runs, self.tidied, said = [], [], io.StringIO()
@@ -101,6 +108,7 @@ class Origin(unittest.TestCase):
                    mock.patch.object(land.Landing, *(("run_leg", legs) if legs else ("run", run))),
                    mock.patch.object(land, "machines", lambda repo: None),
                    mock.patch.object(land, "ci_is_red", lambda url: self.red_run), mock.patch.object(land, "windows", windows),
+                   mock.patch.object(land, "at_rest", at_rest),
                    mock.patch.object(sys, "argv", ["land.py", *words])]
         at = os.getcwd()
         os.chdir(self.main)
@@ -815,12 +823,89 @@ class Behind(Origin):
         self.assertEqual(self.next("--behind", "0123456789ab=nothing there"), 2)
 
 
+class AtRest(Origin):
+    """The tests that run one at a time from a card's lowest clock, on an empty machine, behind the push."""
+
+    NAMED = ("config", "--add", "land.atrest", "node=n0 gpu=1002:1900")
+
+    def red(self, main, out, url):
+        land.log_of(out, land.AT_REST).write_text("     FAIL [   0.138s] (1/2) reims-vgpu tests::the_clear\n")
+        return 1
+
+    def test_the_push_does_not_wait_and_the_next_one_is_told_of_a_red(self):
+        self.git(*self.NAMED)
+        origin = lambda: self.git("ls-remote", self.origin, "development")[:12]
+        pushed = []
+
+        def red(*how):
+            pushed.append(origin() == self.git("rev-parse", "change")[:12])
+            return self.red(*how)
+
+        self.assertEqual(self.land("--push", "change", at_rest=red), 4)
+        self.assertEqual(pushed, [True])
+        self.assertNotIn("tests-at-rest", self.runs[0])
+        self.assertIn("tests::the_clear", self.said)
+        tip = origin()
+        self.commit("the next", {LIBRARY: "// next\n"})
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as refused:
+            self.land("--push", "change")
+        self.assertIn(f"--behind {tip}=WHY", refused.getvalue())
+        self.assertIn("the tests from the clock at rest behind", self.said)
+        self.assertEqual(self.land("--push", "--behind", f"{tip}=a lane mends it", "change"), 0)
+        self.assertEqual(land.behind(self.main), [])
+
+    def test_none_is_owed_where_no_machine_is_named_or_it_is_left_out(self):
+        self.assertEqual(self.land("--push", "change", at_rest=self.red), 0)
+        self.assertIn("tests-at-rest: NOT RUN", self.said)
+        self.git(*self.NAMED)
+        self.commit("the next", {LIBRARY: "// next\n"})
+        self.assertEqual(self.land("--push", "--skip", "tests-at-rest=no code of its", "change", at_rest=self.red), 0)
+
+    def test_the_red_tests_of_the_card_end_the_log(self):
+        self.git(*self.NAMED)
+        out = self.main / "target/land/one"
+        self.commit("one", {LIBRARY: "// one\n", "scripts/internal/test-archive.sh": """
+echo "$@"; mkdir -p "$OUT"; echo '     FAIL [   0.138s] (1/2) reims-vgpu tests::the_clear' > "$OUT/1-a.log"; exit 1\n"""})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("worktree", "add", "-q", "--detach", str(out / "tree"))
+        (out / "tree/scripts/internal/test-archive.sh").write_text("#!/bin/bash" + (
+            out / "tree/scripts/internal/test-archive.sh").read_text())
+        (out / "tree/scripts/internal/test-archive.sh").chmod(0o755)
+        self.assertEqual(land.at_rest(self.main, out, self.origin), 1)
+        self.assertRegex(land.log_of(out, land.AT_REST).read_text(), r"--alone 1002:1900/n0\n +FAIL .* tests::the_clear\n$")
+
+    def test_a_change_of_a_crate_that_makes_a_device_asks_for_them(self):
+        asked = lambda path: any(pattern.search(path) and land.AT_REST in legs for pattern, legs in land.RULES)
+        for path in "crates/reims-vgpu/src/graphics/decode/draw.rs", "crates/reims-vgpu-vulkan/src/gpu.rs", "Cargo.toml":
+            self.assertTrue(asked(path), path)
+        for path in "crates/reims-vgpu-video/src/codec.rs", "crates/reims-vgpu-window/src/lib.rs", "docs/lessons.md":
+            self.assertFalse(asked(path), path)
+
+
 class Scripts(Origin):
+    def test_the_docs_leg_runs_what_githubs_job_does(self):
+        job = (HERE.parents[1] / ".github/workflows/ci.yml").read_text().partition("\n  linux-doc:\n")[2]
+        job = re.split(r"^  \S", job, maxsplit=1, flags=re.M)[0]
+        commands = [line.strip().removeprefix("run: ") for line in job.splitlines() if "cargo doc" in line]
+        self.assertEqual(len(commands), 2)
+        self.assertEqual([line for line in land.DOCS.splitlines() if "cargo doc" in line], commands)
+        for name in ("RUSTDOCFLAGS", "DOC_FEATURES"):
+            value = re.search(rf"^ +{name}: (.*)$", job, re.M)[1]
+            self.assertEqual(re.search(rf"\b{name}=(.*)$", land.DOCS, re.M)[1].strip('"'), value)
+
+    def test_the_docs_are_read_where_the_librarys_code_changed(self):
+        for path, reads in ((LIBRARY, True), (WINDOW, True), ("Cargo.lock", True), (CTL, False),
+                            ("crates/reims-vgpu-window/features.md", False), ("docs/qemu.md", False)):
+            with self.subTest(path):
+                base = self.git("rev-parse", "HEAD")
+                self.commit(path, {path: f"// {path}\n"})
+                self.assertEqual("docs" in land.Plan(self.main, base, "HEAD").legs, reads)
+
     def test_a_landings_own_scripts_ask_for_the_lints_whose_xtask_runs_their_tests(self):
-        for name in ("land.py", "land_test.py", "dispatch.sh", "without-card.sh", "tidy_disk.py", "tidy_disk_test.py",
+        for name in ("land.py", "land_test.py", "dispatch.sh", "hold.py", "without-card.sh", "tidy_disk.py", "tidy_disk_test.py",
                      "keep_qemu.py", "keep_qemu_test.py",
                      "dev-env.sh", "dev_env_test.py", "mini-base.sh", "mini_base_test.py", "windows-tests.sh",
-                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "test_archive_test.py"):
+                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "at-rest.sh", "test_archive_test.py"):
             with self.subTest(name):
                 base = self.git("rev-parse", "HEAD")
                 self.commit(name, {f"scripts/internal/{name}": f"# {name}\n"})
@@ -841,11 +926,12 @@ class Place(Origin):
         words, room = self.asked(reserved, queued, lambda: land.place("linux", 8, self.main))
         return words[0].removeprefix("node="), room
 
-    def asked(self, reserved, queued, ask):
+    def asked(self, reserved, queued, ask, running=()):
         status = {"nodes": [{"alive": True, "exclusive_job": None, "gpus_busy": [], "ram_capacity_mib": 102400,
-                             "ram_reserved_mib": ram * 1024, "facts": {"node": f"n{n}", "gpus": []}}
+                             "ram_reserved_mib": ram * 1024, "facts": {"node": f"n{n}", "os": "linux", "gpus": []}}
                             for n, ram in enumerate(reserved)],
-                  "queued": [{"spec": {"on": {"node": f"n{n}"} if n < 2 else {}, "workspace": f"n{n}-w7" if n == 2 else None,
+                  "running": [*running],
+                  "queued": [{"spec": {"on": {"node": f"n{n}"} if n < 2 else {}, "workspace": f"n{n}-w7" if n == 2 else None, "labels": {},
                                        "priority": priority, "request": {"ram_mib": ram * 1024, "exclusive": alone}}}
                              for n, ram, priority, alone in queued]}
         said = types.SimpleNamespace(stdout=json.dumps(status))
@@ -876,6 +962,22 @@ class Place(Origin):
         self.git("config", "--add", "land.lints", "node=n0")
         self.assertEqual(place("lints"), ["node=n0"])
 
+    def test_one_that_a_lane_holds_is_left_to_it(self):
+        self.git("config", "--add", "land.nvidia", "node=n0 gpu=10de:1e87")
+        self.git("config", "--add", "land.nvidia", "node=n2 gpu=10de:2c19")
+        self.git("config", "--add", "land.hold", held("N0"))
+        place = lambda kind: self.asked([0, 0, 0], [], lambda: land.place(kind, 8, self.main))[0]
+        self.assertEqual((place("linux"), place("nvidia")), (["node=n1"], ["node=n2", "gpu=10de:2c19"]))
+        self.assertEqual(self.asked([0, 0, 0], [], lambda: land.machines_of("linux", self.main)), [["node=n1"], ["node=n2"]])
+        line, missing = self.asked([0, 0, 0], [], lambda: land.archive_line(land.LEGS["video-nvidia"], self.main))
+        self.assertEqual((line[1:4], missing), (["--build-on", "n1,n2", "10de:2c19/n2"], []))
+        # Where it is the only one, the leg waits for it.
+        self.git("config", "--add", "land.lints", "node=n0")
+        self.assertEqual(place("lints"), ["node=n0"])
+        # A landing's own hold keeps none of its legs away.
+        self.git("config", "--replace-all", "land.hold", held("n0", "land"))
+        self.assertEqual(place("linux"), ["node=n0"])
+
     def test_where_all_are_full_the_shortest_queue_takes_it(self):
         # A lane's jobs, of a lower priority, start behind the landing's.
         queued = [(n, ram, priority, False) for n, ram, priority in ((0, 18, 5), (1, 13, 5), (2, 6, 5), (2, 6, 5), (2, 90, 3))]
@@ -885,6 +987,14 @@ class Place(Origin):
     def test_a_leg_queues_on_none_that_a_job_has_alone(self):
         named = self.asked([99, 99, 99], [(1, 6, 5, True), (2, 6, 4, True)], lambda: land.machines_of("linux", self.main))
         self.assertEqual(named, [["node=n0"], ["node=n2"]])
+
+    def test_one_that_a_job_measures_time_on_is_left_to_it(self):
+        job = {"id": "a-1", "node": "n0", "started_at": 0, "spec": {"on": {"node": "n0"}, "labels": {"lane": "x", "timed": "yes"}}}
+        ask = lambda: (land.place("linux", 8, self.main), land.machines_of("linux", self.main))
+        self.assertEqual(self.asked([0, 0, 0], [], ask, [job]), ((["node=n1"], True), [["node=n1"], ["node=n2"]]))
+        said = ("dispatch: refused: n0 has job a-1 of lane x, which measures time and runs there since 02:42 (timed=yes). "
+                "Send yours to another machine, or again once it ended\n")
+        self.assertEqual(land.FULL.search(said)[3], "n0 has job a-1 of lane x, which measures time and runs there since 02:42")
 
     def test_one_that_a_job_waits_to_have_alone_is_left_to_it(self):
         self.assertEqual(self.place([99, 99, 0], [(0, 60, 5, False), (1, 70, 5, False), (2, 1, 5, True)]), ("n0", False))
@@ -1007,6 +1117,16 @@ class Here(unittest.TestCase):
         self.assertEqual((first_codes, second_codes), ([0], [0]))
         self.assertEqual((self.root / "runs").read_text(), "ran\n")
 
+    def test_a_red_from_the_clock_at_rest_is_one_at_once(self):
+        """Such a test ran by itself already: one that fails in half its runs would pass the next."""
+        landing, card, log = self.landing(), self.root / "card.log", self.root / "all.log"
+        landing.alone = mock.Mock(return_value=True)
+        log.write_text(f"FAIL 1002:1900/a (exit 100): 1 failed, log {card}\n")
+        said = "test-archive: run 0123, workspace a-w1\n"
+        for more, green in ("", True), ("test-archive: one at a time, from the card's lowest clock\n", False):
+            card.write_text(said + more)
+            self.assertIs(landing.cards_alone("tests-gpus", land.LEGS["tests-gpus"], log), green)
+
     def test_a_test_that_a_signal_ended_is_not_run_alone(self):
         landing, log = self.landing(), self.root / "card.log"
         landing.job = mock.Mock(return_value=(0, log, None))
@@ -1111,6 +1231,41 @@ class Here(unittest.TestCase):
         said = ("dispatch: refused: n0 takes 2 of our jobs without a card at a time (land.atmost), and a-1 (lane=x) runs, "
                 "a-2 (lane=y) waits there. Send yours to another machine, or again once one of them ended\n")
         self.assertEqual(land.FULL.search(said)[1], "a-1 (lane=x) runs, a-2 (lane=y) waits there")
+
+    def test_a_machine_that_a_lane_holds_is_waited_for(self):
+        said = "dispatch: refused: n0 is held by lane early until 02:30 (land.hold). Send yours to another machine, or again then\n"
+        self.assertEqual(land.FULL.search(said)[2], "n0 is held by lane early until 02:30")
+        self.assertIsNone(land.FULL.search("dispatch: refused: land.hold does not say who holds n0\n"))
+
+    def test_a_job_that_waits_on_a_machine_held_meanwhile_goes_to_another(self):
+        """A landing that ran on sent and kept its legs on a machine that another lane measured on (12-30)."""
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        landing, sent, said = self.landing(), [], []
+
+        def send(line, answer):
+            at = line[line.index("--on") + 1]
+            if sent and at == "node=n0":
+                answer.write_text("dispatch: refused: n0 is held by lane early until 02:30 (land.hold). Send yours\n")
+                return None, None
+            if not sent:
+                subprocess.run(["git", "config", "land.hold", held("n0")], cwd=self.root, check=True)
+            sent.append(line)
+            return f"a-{len(sent)}", mock.Mock()
+
+        cancelled = lambda job: f"cancel {job}" in (self.root / "potluck.said").read_text() if (
+            self.root / "potluck.said").exists() else False
+        landing.send, landing.waits = send, lambda job: job == "a-1" and not cancelled(job)
+        landing.state = lambda job: "cancelled" if cancelled(job) else "queued" if job == "a-1" else "running"
+        leg = land.LEGS["ctl-lints"]
+        with mock.patch.object(land, "machines_of", lambda *_: [["node=n0"]]), mock.patch.object(land, "say", said.append), \
+                mock.patch.object(land, "place", lambda *_, full: (["node=n1"], True)), \
+                mock.patch.object(land, "ASKS_AGAIN", 0.01):
+            self.assertEqual(landing.job("ctl-lints", 1, leg, leg.steps[0], ["node=n0"])[0], 0)
+        self.assertEqual([line[line.index("--on") + 1] for line in sent], ["node=n0", "node=n1"])
+        self.assertEqual(len({line[line.index("--key") + 1] for line in sent}), 2)
+        self.assertIn("lane=land-ctl-lints", sent[0])
+        self.assertTrue(any(line.startswith("ctl-lints: job a-1 is taken back: n0 is held by lane early") for line in said), said)
+        self.assertEqual((self.root / "potluck.said").read_text().splitlines().count("cancel a-2"), 0)
 
     def test_another_refusal_is_red_and_a_stop_ends_the_wait(self):
         for answer, stops, code in (("", False, 2), ("a runs", True, 130)):

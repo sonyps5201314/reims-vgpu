@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,6 +81,34 @@ class Carried(unittest.TestCase):
         for where in (self.main, worktree):
             self.assertEqual(self.carried(where)[:2], (0, [[f"{self.runtime}@{self.rev}"]] * 3))
 
+    def test_the_tests_at_rest_have_a_job_and_a_machine_of_their_own(self):
+        said = self.root / "said"
+        said.mkdir()
+        ran = subprocess.run([self.main / "scripts/internal/test-archive.sh", "--build-on", "a", "1002:1900/b", "--alone",
+                              "1002:15bf/c", "--repeat", "test(=y)", "--ignored", "1002=test(=z)", "--", "-E", "all()"],
+                             env=self.env, capture_output=True, text=True, cwd=self.main)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        jobs = {job[-2].partition("1/2")[1] or "2/2": job for path in said.glob("*.sent")
+                if "--job run" in (job := path.read_text().split("\0"))[-2]}
+        self.assertTrue(jobs["1/2"][-2].endswith(r" 1/2 --repeat test\(=y\) --ignored test\(=z\) -E all\(\)"), jobs["1/2"])
+        self.assertTrue(jobs["2/2"][-2].endswith(" 2/2 --alone"), jobs["2/2"])
+        self.assertEqual(["--exclusive" in jobs[n] for n in ("1/2", "2/2")], [False, True])
+        self.assertIn("PASS 1002:15bf/c, one at a time: Summary", ran.stdout)
+
+    def test_a_test_begins_once_the_card_is_at_its_lowest_clock(self):
+        clock, log = self.root / "clock", self.root / "log"
+        for levels, waits, noted in ("0: 800Mhz *\n1: 2600Mhz \n", False, "rest"), ("0: 800Mhz \n1: 2600Mhz *\n", True, "up"):
+            clock.write_text(levels)
+            log.unlink(missing_ok=True)
+            env = {**self.env, "AT_REST_CLOCK": str(clock), "AT_REST_LOG": str(log)}
+            began = time.monotonic()
+            ran = subprocess.run([HERE / "at-rest.sh", "/bin/sh", "-c", "exit 7"], env=env)
+            self.assertEqual((ran.returncode, log.read_text(), time.monotonic() - began > 0.5), (7, f"{noted}\n", waits))
+        log.unlink()
+        self.assertEqual(subprocess.run([HERE / "at-rest.sh", "/bin/echo", "--list", "x"], env=env, capture_output=True,
+                                        text=True).stdout, "--list x\n")
+        self.assertFalse(log.exists(), "nextest asks what tests there are, which is no test")
+
     def test_a_card_whose_machine_is_its_owners_now_is_tested_on_another(self):
         """A machine whose owner starts a VM there ends the job, which is no answer of the tests'."""
         self.put(self.main / "scripts/internal/dispatch.sh", DISPATCH.replace("echo '", """case " $* " in *node=owners*)
@@ -122,6 +152,45 @@ echo "job $2 is queued"
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
         self.assertIn("was cancelled before it began", ran.stdout + ran.stderr)
         self.assertIn("build: first has room", ran.stdout + ran.stderr)
+
+    def test_a_machine_that_a_lane_holds_is_left_to_it(self):
+        """Refused, a job goes to the next place, or waits where there is none; one that waited there already as the
+        hold was set is taken back."""
+        shutil.copy(HERE / "hold.py", self.main / "scripts/internal")
+        self.put(self.main / "scripts/internal/dispatch.sh", DISPATCH.replace("echo '", """
+[ ! -e "$SAID/$$.sent" ] || case " $* " in *node=held*)
+  if [ ! -e "$SAID/let-go" ]; then
+    rm "$SAID/$$.sent"; echo refused >> "$SAID/refused"; [ "$(wc -l < "$SAID/refused")" -lt 5 ] || : > "$SAID/let-go"
+    echo "dispatch: refused: held is held by lane early until 02:30 (${WHY:-land.hold}). Send yours" >&2; exit 64
+  fi ;; esac
+echo '"""))
+        self.put(self.root / "bin/potluck", """#!/bin/sh
+echo "$*" >> "$SAID/asked"
+[ "$1" = wait ] && echo "     Summary [ 1.000s] 1 test run: 1 passed, 0 skipped"
+[ "$1" = why ] || exit 0
+grep -qa node=later "$SAID/${2#j-}.sent" && { echo "job $2 is queued"; exit 0; }
+echo "job $2 is running"
+""")
+        end = (datetime.now().astimezone() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self.git(self.main, "config", "land.hold", f"later early {end}")
+        said = self.root / "said"
+        for places, left in (("held,free", 0), ("held", 4), ("later,free", 0)):
+            shutil.rmtree(said, ignore_errors=True)
+            said.mkdir()
+            if places == "later,free":  # its dispatch took it a moment before the hold
+                self.put(said / "let-go", "")
+            ran = subprocess.run([self.main / "scripts/internal/test-archive.sh", "--build-on", places, "10de:1e87/c"],
+                                 env={**self.env, "ASKS_AGAIN": "0", "WHY": "timed=yes" if left else "land.hold"},
+                                 capture_output=True, text=True, cwd=self.main)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            refused = said / "refused"
+            if left:
+                self.assertEqual(len(refused.read_text().splitlines()), 5)
+                self.assertIn("build: waits: held is held by lane early until 02:30", ran.stdout + ran.stderr)
+            elif places == "held,free":
+                self.assertEqual(len(refused.read_text().splitlines()), 1)
+        self.assertIn("is taken back: later is held by lane early", ran.stdout + ran.stderr)
+        self.assertEqual((said / "asked").read_text().count("cancel "), 1)
 
     def test_a_checkout_that_is_named_is_taken(self):
         self.assertEqual(self.carried(self.main, CARRY="/other@0123")[:2], (0, [["/other@0123"]] * 3))

@@ -12,7 +12,8 @@ library, which runs it on Vulkan through [`metal2vulkan`](https://github.com/ste
 and draws the guest's display into a window of its own. On a Mac the library runs on Vulkan too,
 on Mesa's KosmicKrisp driver rather than on Metal, and the guest's side is built there. x86-64 VMs
 run on Linux and Windows hosts, and arm64 VMs under HVF on Apple silicon Macs, under KVM on arm64
-Linux and under TCG on x86-64 Linux and Windows ([qemu.md](qemu.md), "arm64 guests").
+Linux and, on x86-64 Linux and Windows, on Rootstock where it can run them, else under TCG
+([qemu.md](qemu.md), "arm64 guests").
 
 The library's C API (`crates/reims-vgpu-c/include/reims_vgpu.h`, specified in [api.md](api.md)) is
 its interface to QEMU: `cargo xtask dist` writes the library, the header and a pkg-config package
@@ -56,6 +57,9 @@ scripts/internal/           what developing the project runs
                             through kache where it is installed (below)
   test-archive.sh           the workspace's tests on several Linux GPUs from
                             one build (below)
+  at-rest.sh                runs one test from the card's lowest clock, as
+                            test-archive.sh --alone has them
+                            (test_archive_test.py tests it too)
   land.py                   lands finished branches: the checks, then the push
                             (land_test.py is its test, which xtask's tests run)
   tidy_disk.py              removes what landings and lanes leave on the disk,
@@ -71,6 +75,9 @@ scripts/internal/           what developing the project runs
                             and to no machine that takes no job of ours; one
                             that asks for no GPU is shown none
                             (dispatch_test.py is its test, as land.py's)
+  hold.py                   holds a machine for one lane's measurement, for 3
+                            hours at most: dispatch.sh sends it no other job
+                            (dispatch_test.py tests it too)
   mac-lints.sh              clippy for the Mac, and reims-ctl's
                             lints for the Mac, Windows and arm64 Linux, on Linux
   conformance.sh            the video decoders' conformance suite in a job,
@@ -120,12 +127,13 @@ LICENSE                     the license, and LICENSES/ its texts ("License", bel
 
 ## What you need
 
-- A Linux host for the library and for VMs (on x86-64, x86-64 VMs under KVM and arm64 VMs under TCG;
+- A Linux host for the library and for VMs (on x86-64, x86-64 VMs under KVM and arm64 VMs on
+  Rootstock or under TCG;
   on arm64, arm64 VMs under KVM; VMs on our GPU need Linux 7.2 or later), and an Apple silicon Mac
   for the metallibs and the guest's kexts, where arm64 VMs run under HVF. Every Rust binary built on
   the Mac is arm64 (`aarch64-apple-darwin`): rustc's arm64e target has no pointer authentication,
   and its binaries crash before `main` (`rust-toolchain.toml`). An x86-64 Windows PC runs x86-64 VMs
-  under WHPX and arm64 VMs under TCG, with the library and QEMU built in MSYS2's CLANG64 shell
+  under WHPX and arm64 VMs on Rootstock or under TCG, with the library and QEMU built in MSYS2's CLANG64 shell
   (`scripts/install.ps1`).
 - The toolchain `rust-toolchain.toml` pins: nightly-2026-11-03 with rustfmt and clippy, for rustc's
   parallel front end (`-Zthreads`, in `.cargo/config.toml`) and for builds of one crate that share
@@ -934,6 +942,11 @@ What a test reads must therefore not name the machine that built it: its files b
 `std::env::var_os("CARGO_MANIFEST_DIR")`, as above, and its programs beside
 `std::env::current_exe()`. `env!("CARGO_MANIFEST_DIR")` passes where the build's workspace is still
 there and fails on every other machine.
+
+`--alone CARD` has a job of its own run the tests that make an rt device once more on a Radeon, one at a
+time, with the machine to itself and each test from the card's lowest clock. Work beside a test keeps the
+clock up, and hides faults that a desktop at rest shows ([lessons.md](lessons.md)). On a Radeon 780M the 948
+tests took 130 s so (**measured** 2026-12-30).
 
 #### Dist
 

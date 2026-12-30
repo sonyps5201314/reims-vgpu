@@ -328,14 +328,13 @@ blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the h
 macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
 workaround.
 
-## An Apple silicon VM can have no sound on an M3 with Linux
+## No sound on an M3 with Linux
 
-On an M3 Mac that runs Linux, an Apple silicon VM had no sound and could be very slow
-([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). The processor counts time at
-1 GHz there, and macOS is made for the 24 MHz of a Mac. reims-ctl now has macOS count at 24 MHz on
-such a computer. You need to do nothing but update reims-ctl, shut the VM down and start it again. A
-suspended VM needs that too. We tried it on another kind of computer with that rate set, not on an
-M3.
+An M3's processor counts time at 1 GHz under Linux, and macOS is made for the 24 MHz of a Mac. An
+Apple silicon VM used to have no sound there and could be very slow
+([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). reims-ctl now has macOS count at
+24 MHz on such a computer. If your VM is from before that, update reims-ctl, shut the VM down and
+start it again: a restart in macOS isn't enough, nor is resuming a suspended VM.
 
 It knows the macOS versions from 14.0 to 27.3.1. On a later one it may not work, and the VM then has
 no sound and can be slow, as before: `reims-ctl start` says so, and a newer reims-vgpu may be able
@@ -453,7 +452,7 @@ microphone.
 
 ## An emulated Apple silicon VM has no sound
 
-Where QEMU emulates its CPU, as on Windows, and on x86-64 Linux where Rootstock doesn't run it, an
+Where QEMU emulates its CPU, as on an x86-64 computer where Rootstock doesn't run it, an
 Apple silicon VM has neither a speaker nor a microphone. On Rootstock and on an arm64 Linux host it
 has both, and we haven't tried to record there. Prebuilt releases before the nightly of 30 December
 2026 and the weekly one of 4 January 2027 have no Rootstock, and emulate every version on x86-64
@@ -468,27 +467,26 @@ the same macOS, on Rootstock and emulated, but its CPU signs nothing and every c
 working out each signature makes a VM slower. On an Apple silicon Mac, in macOS or Linux, a VM uses the
 Mac's own pointer authentication.
 
-## A program or macOS can crash in an Apple silicon VM on Rootstock, in rare cases
+## On an older Intel processor, a program in an Apple silicon VM may read macOS's own memory
 
-This version of [Rootstock](https://github.com/steelbrain/rootstock), which runs Apple silicon
-(arm64) VMs on an x86-64 computer, has a fault: in rare cases a program in the VM, or macOS itself,
-can crash or misbehave. We haven't seen it happen in a VM, but it could also save wrong data. A
-later version of reims-ctl will fix it.
-
-Until then, keep a backup of such a VM: shut it down and copy its folder, without the file
-`translated-code`. Keep important work outside the VM too. If a program crashes or misbehaves, start
-it again; if macOS does, restart the VM. `reims-ctl show NAME` says whether Rootstock runs your VM.
-
-## An Apple silicon VM on Rootstock takes at most 32 GB of memory
-
-Apple silicon (arm64) VMs take at most 32 GB for now where
-[Rootstock](https://github.com/steelbrain/rootstock) runs them, and reims-ctl doesn't start one that
-has more. Lower **Memory** in its settings, or run `reims-ctl set NAME --memory 32G`.
+On an Intel processor with the flaw called Meltdown (most from before 2019), a program in an Apple
+silicon (arm64) VM that [Rootstock](https://github.com/steelbrain/rootstock) runs may be able to read
+memory that belongs to that VM's macOS and not to the program. It can't reach the host or other VMs
+this way. Rootstock's log says when a processor doesn't report itself free of the flaw: the file
+`logs/qemu.log` in the VM's folder then has a line with "this CPU does not say that it is free of
+Meltdown". We know this from how Rootstock works, and haven't tried such an attack.
 
 ## An iOS simulator's first start can take several minutes on Rootstock
 
 In an Apple silicon (arm64) VM that [Rootstock](https://github.com/steelbrain/rootstock) runs, the
 first start of an iOS simulator can take several minutes.
+
+## On a busy Windows PC, macOS in an Apple silicon VM can stand still
+
+On Windows, while other programs use every core of the PC, macOS can stand still in an Apple silicon
+(arm64) VM that [Rootstock](https://github.com/steelbrain/rootstock) runs. It goes on once they leave
+a core free. Giving the VM fewer virtual CPUs helps, about a third of the PC's threads. We have seen
+this only while macOS starts.
 
 ## Safari pages can hang in an emulated Apple silicon VM
 
@@ -515,13 +513,24 @@ We got both messages by letting lookups on the host fail. One failed lookup in t
 the download made the installer give up and start again from zero, and so did 12 seconds without a
 network. A VM now holds such a failure back for up to 30 seconds, so macOS asks again. In our test
 the installer then got through 10 to 16 seconds of failed lookups at each of these moments, and
-through a minute without a route to Apple's servers. We don't know what made the lookups fail on the
-host in the report.
+through a minute without a route to Apple's servers. On the host in the report, Tailscale's DNS
+server later answered every lookup of an Apple server with an error, where a public one answered.
+The host's DNS settings had changed by then, so this may not be what stopped the install.
 
 The installer still stops if lookups fail for longer than 30 seconds. A VM asks one DNS server: on a
 Linux host, the first IPv4 one listed in `/etc/resolv.conf`, and never the others on the list. With
 Tailscale's DNS on, that is Tailscale's, `100.100.100.100`. A VPN or a filter that always refuses a
 name still refuses it to the VM, up to 30 seconds later the first time.
+
+To check that server, put its address in place of `SERVER`:
+
+```sh
+dig @SERVER swscan.apple.com
+```
+
+If it says `status: SERVFAIL`, the VM can't look the name up either. Mend your host's DNS, or use
+another server until macOS has downloaded: `tailscale set --accept-dns=false` turns Tailscale's DNS
+off, and `--accept-dns=true` turns it on again.
 
 If an online install fails this way, make the VM with the offline installer. Your host downloads
 all of macOS first, and the install then needs no network:
@@ -854,6 +863,22 @@ that reports an Apple GPU family. Our virtual GPU doesn't report one, because it
 only once it can do everything that family promises. Intel Mac guests aren't affected: Preview
 shows 3D models there.
 
+## Live Text finds no text on an Apple silicon guest running macOS 27
+
+On an Apple silicon (arm64) guest running macOS 27, you can't select or copy the text in a photo or
+a screenshot. Live Text finds none, and an app that reads text with macOS's accurate recognition
+gets none either, without an error. macOS 27 on Apple silicon runs that recognition only on a Neural
+Engine, which our virtual machines don't have. We saw this on macOS 27.0.1 and 27.2.1. On Apple
+silicon guests with macOS 14.6.1, 15.6.1 and 26.6.2, and on an Intel Mac guest with 26.7.2, it reads
+the text.
+
+## Some textures are missing on an Apple silicon guest with an NVIDIA or AMD GPU
+
+On an Apple silicon (arm64) guest, things can be black or missing in an app that draws in 3D. In
+Maps, we saw two buildings in Berlin all black from close up, on an NVIDIA RTX 2080. Such apps can
+bring their textures in compressed formats that Apple's GPUs read, such as ASTC and ETC2. NVIDIA's
+and AMD's graphics cards can't read them, and our virtual GPU doesn't unpack them yet.
+
 ## A Cycles render on the GPU never starts in Blender 3.6
 
 With an AMD or Intel GPU, a render with Cycles on the graphics card in Blender 3.6 waits for ever
@@ -861,12 +886,17 @@ instead of starting. This happens with the nightly builds from December 25 to De
 the weekly release of December 28 (2026-12-28.5b25cbd). The weekly release of December 22 doesn't
 have the problem. We haven't tried those builds with an NVIDIA GPU, so you may see it there too.
 
-The nightly release of December 29 (2026-12-29.18e7a27) fixes it. To get it before the next weekly
-release, run `reims-ctl update --channel nightly`, then shut the VM down and start it again. The
-first GPU render of a scene prepares Blender's GPU programs and can take several minutes to begin,
-longer while your computer is busy. Later renders of that scene start much sooner, also after you
-quit Blender and open it again. If you stay on an affected build, render on the processor: in
-Blender's Render Properties, set "Device" to "CPU".
+With an AMD GPU, the nightly release of December 29 (2026-12-29.18e7a27) fixes it. We rendered a
+scene with the fix on a Radeon 780M. To get it before the next weekly release, run
+`reims-ctl update --channel nightly`, then shut the VM down and start it again. The first GPU render
+of a scene prepares Blender's GPU programs and can take several minutes to begin, longer while your
+computer is busy. Later renders of that scene start much sooner, also after you quit Blender and
+open it again. If you stay on an affected build, render on the processor: in Blender's Render
+Properties, set "Device" to "CPU".
+
+With an Intel GPU, render on the processor with every build. When we last tried a GPU render, in
+November on an Iris Xe under Linux, the host's graphics driver needed more memory to prepare most of
+Blender's largest GPU programs than we let it take. We haven't tried on an Intel GPU since.
 
 ## An app that computes on the GPU could show garbage or hang on an Intel or AMD GPU
 
@@ -1140,14 +1170,22 @@ X11 session whose touchpad uses the libinput driver, the guest also learns when 
 ends, so pages stretch past their edge and spring back, and they coast on when you lift your fingers.
 We haven't tried the X11 part with a real touchpad yet. With another X11 touchpad driver, and where
 the VM's window goes through XWayland, scrolling stops as you lift your fingers, and pages stop at
-their edge. Pinching zooms under Wayland and on an X server that reports it, once you've scrolled or
-pinched over the window since the guest started; we haven't tried that with a real touchpad yet. Swiping
-sideways scrolls sideways but doesn't go back or forward in Safari or Chrome: use the browser's
-buttons, or Command-[ and Command-].
+their edge.
 
-An Apple silicon (arm64) guest on a Linux host zooms by a pinch the same way, but of a swipe it learns
-only how far your fingers move, under Wayland too: when you lift them, scrolling stops at once, and
-pages don't stretch past their edge. On a Mac host it coasts and stretches, and you zoom by pinching
+Once you've scrolled or pinched over the window since the guest started, more gestures reach the guest
+as a trackpad's:
+- swiping sideways with two fingers, to go back and forward in Safari and Chrome, where the guest learns
+  when a swipe begins and ends;
+- pinching, to zoom, under Wayland and on an X server that reports it, and under Wayland twisting, to turn;
+- swiping with three and four fingers, for Mission Control and spaces, under Wayland alone, while the
+  VM's window has the keyboard, and where the desktop passes these on to apps. GNOME and KDE Plasma act
+  on them themselves, and the guest gets none there.
+
+We haven't tried any of these with a real touchpad yet. Where a sideways swipe doesn't go back or
+forward, use the browser's buttons, or Command-[ and Command-].
+
+An Apple silicon (arm64) guest on a Linux host takes the same gestures, and its pages stretch and coast
+with them too. On a Mac host it coasts and stretches, and you zoom by pinching
 and turn by twisting, and a sideways swipe goes back and forward in Safari, once two fingers have
 rested on the trackpad over the window since the guest started. We haven't tried the Mac's pinch, twist
 and sideways swipe with a real trackpad yet.
@@ -1300,7 +1338,8 @@ to do. Where we can, the VM's CPUs stand still for that moment, so that nothing 
 | On Linux with an AMD or NVIDIA graphics card, or AMD's integrated graphics | We have seen no case |
 | On Linux with Intel's integrated graphics | Only while a program makes a texture over memory in more than 1,024 pieces, which is rare, or over any memory if you have no access to `/dev/udmabuf` |
 | An Intel (x86-64) VM on Windows, or any VM on a Mac | No, its CPUs stand still. Only if your computer is so busy that they can't be stopped in time |
-| An Apple silicon VM on Windows | Yes, in rare cases, while a program gives memory to the GPU: its CPUs can't be stopped there |
+| An Apple silicon VM on Windows, on Rootstock | No, its CPUs stand still. Only if your computer is so busy that they can't be stopped in time |
+| An Apple silicon VM on Windows, emulated | Yes, in rare cases, while a program gives memory to the GPU: its CPUs can't be stopped there |
 
 If you want to know whether it could have happened in your VM, look for `guest-not-held` or
 `guest-holds-ran-out` in QEMU's log.
@@ -1496,6 +1535,11 @@ A guest reaches the machines on your network through QEMU, so your Mac may ask w
 app you started the VM from, can find devices on your local network. If you don't allow it, the
 guest may reach the internet but not your file server or your router's page. You can change the
 answer in System Settings, under Privacy & Security, then Local Network. We haven't tried this yet.
+
+### Shapes drawn as a wireframe are filled
+
+Where an app asks for the edges of its shapes alone, as a wireframe view in a 3D app can, you see
+the shapes filled. Mesa's driver for the Mac can't draw them as edges.
 
 ### Opening apps copies more than on Linux
 
