@@ -959,15 +959,16 @@ line between them.
 
 What gets logged:
 - Where udmabuf is not the process's, a warning when the guest's RAM is
-  leased, if the RAM at a mapping per 4 KiB page would not fit.
+  leased, if the RAM at a mapping per page (4 KiB, on an arm64 host 16 KiB, or the
+  host's where that is larger) would not fit.
 - Each answer given for want of mappings, counted, at the first and at each
   power of two (after the first at debug), and in the degradation counts as
   `out-of-host-memory`.
 - On a device that needs pages mapped from their files, an information line
-  if imports of all of the guest's RAM, a mapping per 4 KiB page, would come
+  if imports of all of the guest's RAM, a mapping per such page, would come
   within the headroom of the budget, with the `sysctl -w
   vm.max_map_count=...` value that covers them (2^23, 8,388,608, for a 16 GiB
-  guest): past that, buffers and heaps not bound in a chunk are copied.
+  guest on x86-64): past that, buffers and heaps not bound in a chunk are copied.
 - Each buffer or heap copied for want of mappings is counted with
   its bytes, logged at the first and at each power of two (after the first
   at debug), and written to
@@ -2575,8 +2576,33 @@ and reims-ctl's (`crates/reims-ctl/src/usb/windows.rs`):
   software in libusb's place: of the seconds in which a stream ran, not one of
   518 had all its sound before, and most had none; with it 300 of 854 had. The
   other jobs differed between the two. On a Linux host four boots had no stop.
-  **Unknown**: a real interface, and why macOS at times still queues no sound
-  for 1 to 3 s, once 10 s, on such a busy host, while it goes on recording.
+  macOS at times still queues no sound for 1 to 3 s on such a busy host, while
+  it goes on recording. In the three such stops that were traced, macOS's own
+  sound programs had done nothing for 0.9 to 1.4 s and no USB event was lost.
+  **Unknown**: a real interface, and one stop of 10 s.
+- A stream sometimes doesn't start. macOS's USB sound driver reads the
+  controller's frame counter (MFINDEX) at each start, twice in a row, and
+  wants the two within 80 µs in one of ten tries, which take about 1 ms
+  together. Where none is, it logs `performStartIO failed`, and the app plays
+  to nothing until it starts its sound again. **Measured** on one quiet
+  Windows host with a Core i7-8700B and an idle 26.7.2 guest, 2026-12-29: 43
+  of 162 starts failed. The processor's clock was timed at each read in 92 of
+  them: it was under 1.8 GHz in all 28 that failed, and over it in 59 of the
+  64 that didn't. A read takes 13 to 16 µs at best, most of it the
+  hypervisor's way out of the guest and back, and about 50 µs in the starts
+  that failed. What didn't raise the clock at a start: QEMU's process and its
+  vCPU threads exempt from Windows' power throttling, and the vCPU threads in
+  the multimedia scheduler's Audio class. With an input event on the host 0.2 s
+  before the start, 8 of 48 failed, and 13 of 46 without, which chance can
+  explain. On busy hosts, Linux ones too, fewer than 1 in 100 failed.
+- Under WHPX a plain 32-bit or 64-bit load or store of a device's register has
+  a short path past QEMU's instruction emulator (`whpx_try_mmio_read`,
+  `whpx_try_mmio_write`). **Measured** on the same host, medians: QEMU's work
+  for a load of MFINDEX 1.9 µs instead of 4.2, and for a 32-bit store 3.5
+  instead of 7.5; with a build beside the VM, 2.4 instead of 6.1 for a 64-bit
+  load and 2.6 instead of 6.3 for a 64-bit store. In a boot that played to a
+  USB sound device about 4 in 10 of all loads and stores were 64-bit ones, of
+  macOS's xHCI driver, and 98.7% of all took the short path.
 - reims-ctl lists the devices through QEMU's own `libusb-1.0.dll`, beside
   QEMU's binary, as QEMU asks for them. With no QEMU installed, or no libusb
   beside it, it lists none, and says so. Names and drivers come from
@@ -4117,7 +4143,7 @@ describes the machine and how to run it on Ambrosia.
 `reims-ctl start` runs an arm64 VM on that machine as `check-boot.sh` boots
 one ("arm64 guests: the boot check of our configuration", below), with:
 - the image of Ambrosia's release that `crates/reims-ctl/src/ambrosia.rs`
-  pins, 0.1.6, by its zip's and its image's SHA-256. The installer's
+  pins, 0.1.7, by its zip's and its image's SHA-256. The installer's
   `reims-ctl __record-install` downloads it into the data directory, as an
   update of a prebuilt release does where there is an arm64 VM, and a start
   downloads it where it is missing;
@@ -4253,12 +4279,58 @@ reims-ctl keeps the QEMU a VM was suspended on until its next boot.
 
 ### arm64 guests: the clock
 
-The guest's counter runs at 24 MHz, as on Apple silicon. Under HVF and KVM it is
-the CPU's own. Under TCG vendor/qemu works it out from the VM's clock as the
+The guest's counter runs at 24 MHz, as macOS has it on Apple silicon. Under HVF
+and KVM it is the CPU's own, and KVM can shift it but not scale it (read from
+KVM's interface). Under TCG vendor/qemu works it out from the VM's clock as the
 exact product with the frequency (`target/arm/gtimer-count.h`). Upstream QEMU
 divides by a period in whole nanoseconds, 41 for 41.67, which makes the guest's
 clock 1.6 % fast. The timers are set in nanoseconds, for the first one at which
 the counter has reached a timer's value.
+
+On some hosts Linux runs that counter at 1 GHz, on an M3 for one (**reported**,
+issue 426), and KVM gives it to the guest so. macOS counts on a Mac's 24 MHz:
+- Its sound server asks for realtime threads with a period, a computation and a
+  constraint of 1,200 ticks, 50 microseconds at 24 MHz and 1.2 at 1 GHz. The
+  kernel takes no computation under 50 microseconds (read from the kernels of 24
+  releases, 14.0 to 27.3.1), and each player ends with
+  `AudioQueueStart failed (35)`.
+- Swift's runtime turns nanoseconds into ticks by a fixed 125/3 on Apple's arm64
+  (read from its public source, `DispatchGlobalExecutor.cpp`), so a `Task.sleep`
+  ends after a 41st of its time at 1 GHz. imagent and rapportd, which sleep so
+  in a loop, never rest: 245 % and 130 % of a CPU (**reported**, issue 426).
+
+So from 0.1.7 on Ambrosia changes the kernel in memory before it starts, where
+the counter runs faster than 24 MHz: each of its reads of the counter gives the
+count scaled down, each setting of its timer is scaled up, and user space is
+told to ask the kernel for the time (Ambrosia's docs/boot-process.md, "A counter
+faster than a Mac's"). All of macOS then sees 24 MHz. Where the counter runs at
+24 MHz nothing is changed.
+
+**Measured** 2026-12-29 on Rootstock, whose counter can be set to 1 GHz, with
+macOS 14.6.1, 26.6.2 and 27.3; no host that counts at 1 GHz was tried, nor KVM:
+
+| | unchanged | with Ambrosia's change |
+|---|---|---|
+| imagent | 245 % of a CPU | at rest |
+| a tone of 70 s | no sound | plays in 70.5 to 71.3 s, whole, at its pitch |
+| waits of 1 s (`dispatch_after`, `usleep`, `mach_wait_until`) | 1.01 to 1.11 s | 1.00 to 1.07 s |
+| the clock over 500 s | | 0.33 ppm off the host's counter |
+| 8 threads that read the time for 20 s | | never a step back |
+| a `mach_absolute_time` | 16 to 23 ns without the kernel | 0.2 to 0.4 microseconds |
+
+What stays as it was:
+- **A program that reads `CNTVCT_EL0` itself** sees the host's 1 GHz, as
+  `CNTFRQ_EL0` tells it: right for one that goes by that register, 41 times too
+  much for one that takes 24 MHz or `mach_timebase_info` for its rate. In macOS
+  27.3 those with such reads, beside dyld and libsystem, are JavaScriptCore, apsd
+  and Rosetta, which read `CNTFRQ_EL0` too, and VFX, CryptexServer and
+  SensorAccess (**measured** by a scan of the shared cache, `/usr` and most of
+  `/System/Library`).
+- **A kernel that isn't built as those of 14.0 to 27.3.1** starts unchanged, with
+  sound and waits as before. Ambrosia says why on the serial port, which
+  reims-ctl keeps in the VM's serial log on such a host whatever the VM's logs
+  are set to, and a start and the VM's page then say so
+  (`runtime::counter_warning`).
 
 **Measured** with macOS 26.6.2 on an x86-64 host, network time off, the guest's
 clock against the host's over ten minutes: 1.6260 % fast (9.8 s) with upstream's
@@ -4283,6 +4355,30 @@ guest's on by the sleep. Under KVM the host's counter runs on through the sleep,
 so the guest's clock is right, but its waits have aged by the sleep. TCG on a Mac
 is the same, and on Windows where the performance counter counts the sleep. (Read
 from the code: no host was put to sleep for it.)
+
+### arm64 guests: held still under HVF
+
+On a Mac QEMU stops the guest's vCPUs while the library lays a texture over an
+app's memory ([api.md](api.md), "Holding the guest"), by the gate before
+`hv_vcpu_run` (`target/arm/hvf/hvf.c`). **Measured** on 2026-12-29 on an M3 Max,
+macOS 27.3 with 4 vCPUs: a program made textures over new memory of 8 MiB, one
+after the other, while four threads added to words of it.
+
+| the guest | textures | additions lost without holds | with them |
+|---|---|---|---|
+| quiet | 200 | 755,329 | 0 |
+| four busy loops beside it | 200 | 259,755 | 0 |
+| six pauses of the VM meanwhile | 400 | not run | 0 |
+| after a restart in the middle of a run | 100 | not run | 0 |
+
+Each texture took one hold, 1.3 ms on average and 2.2 ms at most. The second
+with the most had 41, together 55 ms. None was refused and none ran out.
+
+In ordinary use there was no hold at all: none in macOS's start, in two minutes
+at the desktop, while a window was dragged about, or while a page moved 36
+canvases that it drew anew each frame. Two runs of 12 s each gave the same frames
+with holds and without: 60.0 a second in the drag, and on the page 55 of the
+window's and 33 to 36 of its own.
 
 ### arm64 guests: a fast mouse
 

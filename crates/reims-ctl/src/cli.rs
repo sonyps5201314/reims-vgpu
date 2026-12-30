@@ -2628,8 +2628,8 @@ fn list(json: bool) -> Result<()> {
         "{:<20} {:<10} {:>5} {:>7} {:<11} DIR",
         "NAME", "STATE", "CPUS", "MEMORY", "GRAPHICS"
     );
-    // Why each paused VM is paused, how to see a headless one's screen, and which is still on an
-    // older reims-vgpu, below the table.
+    // Why each paused VM is paused, how to see a headless one's screen, which the system ended for
+    // memory, and which is still on an older reims-vgpu, below the table.
     let mut notes = Vec::new();
     for e in &reg.vms {
         match Vm::load(&e.dir) {
@@ -2644,6 +2644,10 @@ fn list(json: bool) -> Result<()> {
                         "{} runs headless, with no window: reims-ctl view {} shows its screen",
                         e.name, e.name
                     ));
+                } else if state == State::Stopped
+                    && let Some(end) = runtime::last_end(&vm)
+                {
+                    notes.extend(end.listed(&e.name));
                 }
                 println!(
                     "{:<20} {:<10} {:>5} {:>7} {:<11} {}",
@@ -2793,9 +2797,9 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     println!("created {name} in {}", paths::tilde(&vm.dir));
     // A start says it itself.
     if !a.start
-        && let Some(n) = create::memory_note(vm.config.memory_mib, vm.config.profile)
+        && let Some(n) = memory_said(&vm, host)
     {
-        println!("{name}: {n}");
+        println!("{n}");
     }
     let windows = host.os == crate::host::Os::Windows;
     if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
@@ -3235,6 +3239,16 @@ fn controller_named(q: &vm::Q35) -> String {
         None if q.installer.is_none() => format!("{now}, NVMe from its next start"),
         None => format!("{now}, NVMe from its first start after its installer is ejected"),
     }
+}
+
+/// What `create` and `set` say of a VM's memory, in a line: that it is more than the VM starts with, or
+/// that it leaves this computer too little.
+fn memory_said(vm: &Vm, host: Host) -> Option<String> {
+    let over = crate::engine::check_memory(vm, host).err();
+    over.map(|e| e.to_string()).or_else(|| {
+        let note = create::memory_note(vm.config.memory_mib, vm.config.profile)?;
+        Some(format!("{}: {note}", vm.name()))
+    })
 }
 
 /// What `create` and `set` say where they take a forward on every interface (0.0.0.0) on a Windows
@@ -3878,9 +3892,9 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     };
     println!("{}: saved{note}", vm.name());
     if a.settings.memory.is_some()
-        && let Some(n) = create::memory_note(vm.config.memory_mib, vm.config.profile)
+        && let Some(n) = memory_said(&vm, host)
     {
-        println!("{}: {n}", vm.name());
+        println!("{n}");
     }
     if a.webcam.is_some() {
         for s in crate::webcam::follow(&vm, host)? {
@@ -4651,12 +4665,25 @@ fn doctor_on(
         line(ok, "Bridge", detail);
     }
     let checked = || gpu::checked(&install::qemu_binary_or_default(profile));
+    // A speed-up only, on NVIDIA where udmabuf opens (runtime::max_map_count): for the VM that
+    // needs the most, or a new one.
+    let map_count = |udmabuf: bool| {
+        let n = runtime::host_max_map_count()?;
+        let guests = (vms.iter()).map(|vm| (vm.config.memory_mib, vm.config.profile));
+        let new = (create::default_memory_mib(profile, None), profile);
+        let copies = udmabuf && runtime::host_has_nvidia();
+        let page = crate::os::page_size();
+        Some(runtime::map_count_line(n, guests, new, page, copies))
+    };
     match host.os {
         crate::host::Os::Linux if profile.accel(host) == "kvm" && profile != Profile::Q35X86_64 => {
             let (ok, detail) = kvm_check(host, &vms);
             line(ok, "/dev/kvm", detail);
-            let (ok, detail) = udmabuf_check();
-            line(ok, "/dev/udmabuf", detail);
+            let (udmabuf, detail) = udmabuf_check();
+            line(udmabuf, "/dev/udmabuf", detail);
+            if let Some(detail) = map_count(udmabuf) {
+                line(true, "vm.max_map_count", detail);
+            }
             let (ok, detail) = vulkan_line(&gpus(), checked(), &no_linux_gpu(), gpu::why_none);
             line(ok, "vulkan", detail);
             let (ok, detail) = usb_check(profile);
@@ -4667,23 +4694,8 @@ fn doctor_on(
             line(ok, "/dev/kvm", detail);
             let (udmabuf, detail) = udmabuf_check();
             line(udmabuf, "/dev/udmabuf", detail);
-            if let Some(n) = runtime::host_max_map_count() {
-                // A speed-up only, on NVIDIA where udmabuf opens (runtime::max_map_count): for
-                // the VM that needs the most, or a new one.
-                let guests = (vms.iter()).map(|vm| (vm.config.memory_mib, vm.config.profile));
-                let new = (create::default_memory_mib(profile, None), profile);
-                let (memory_mib, guest) = runtime::most_mapped(guests, new);
-                let note = (udmabuf && runtime::host_has_nvidia())
-                    .then(|| runtime::map_count_note(n, memory_mib, guest))
-                    .flatten();
-                line(
-                    true,
-                    "vm.max_map_count",
-                    match note {
-                        Some(note) => format!("{n}: {note}"),
-                        None => n.to_string(),
-                    },
-                );
+            if let Some(detail) = map_count(udmabuf) {
+                line(true, "vm.max_map_count", detail);
             }
             // Never a failure, as the guest's drivers make up for a TSC the host doesn't trust.
             if let Some(source) = runtime::host_clock_source() {

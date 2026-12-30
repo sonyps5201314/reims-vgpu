@@ -230,7 +230,7 @@
 //! texture over a buffer of (below). A buffer of bytes the device copies, which no caller asks for,
 //! is unbuilt ([`Unbuilt::Buffer`]), and so is a texture over a surface's plane of a format
 //! that reads beside the plane ([`Unbuilt::IosurfaceTexture`]), but for a texture over plane 0 of
-//! a two-plane surface of the nine YCbCr formats rt holds as their planes, which rt makes
+//! a two-plane surface of the fifteen YCbCr formats rt holds as their planes, which rt makes
 //! over both planes ([`ycbcr_conversion`], which says where they stay unbuilt).
 //!
 //! **Tiled textures** (`newTiledTextureWithDescriptor:offset:bytesPerRow:`): rt's tiled form
@@ -317,6 +317,7 @@ use super::copied::Kind;
 use super::descriptor::rt_texture_descriptor;
 use super::device::{OVER_ROWS, RtDevice};
 use super::diag::{Call, ImportPath, InBuffer, Made, Shape};
+use super::known_range::{Bytes, KnownRange};
 use super::texture::{self, RtTexture, refused_metal};
 use super::tiled::{self, Tiled};
 use super::unbuilt::{Unbuilt, refuse, rt_refused, rt_refused_nil};
@@ -1577,15 +1578,15 @@ pub(super) enum Naming {
     Bytes(HostPtr),
 }
 
-/// The known block of `class` that holds the `length` bytes at GPU address `pin` and is the one
-/// `naming` names, and their offset in it.
+/// The `length` bytes at GPU address `pin`, where a known block of `class` holds them that is the
+/// one `naming` names.
 pub(super) fn known_at(
     device: &RtObj<RtDevice>,
     pin: u64,
     length: u64,
     class: rt::MemoryClass,
     naming: Naming,
-) -> Option<(rt::Block, u64)> {
+) -> Option<KnownRange> {
     let known = device.known_blocks();
     let (block, offset) = known.at(pin, length)?;
     let named = match naming {
@@ -1595,7 +1596,7 @@ pub(super) fn known_at(
             first.and_then(|first| first.checked_add(offset)) == Some(at.addr().to_u64())
         }
     };
-    (block.class == class && named).then_some((block, offset))
+    (block.class == class && named).then(|| KnownRange::new(block, offset, length))
 }
 
 /// The buffer at `pin` of `length` bytes and options `o`, where the range lies in the known block
@@ -1615,7 +1616,8 @@ fn in_known(
         Storage::Managed => return None,
     };
     let named = Naming::Block(pin.block?);
-    let (block, offset) = known_at(device, pin.at, length, class, named)?;
+    let range = known_at(device, pin.at, length, class, named)?;
+    let (block, offset) = range.kept(Bytes::WrittenByTheMake);
     match device.rt().new_buffer(block.id, offset, length, zero_from) {
         // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
         // does (the module's docs, "A copy at the refusal point").
@@ -1673,6 +1675,7 @@ pub(super) fn take(
     length: u64,
     holds: BlockHolds,
 ) -> Result<rt::Block, NilCause> {
+    super::overlap::asking(sel, class, length);
     let taken = match holds {
         BlockHolds::Anything => device.rt().take_block(class, length),
         BlockHolds::Buffers => device.rt().take_buffer_block(class, length),
@@ -1816,9 +1819,13 @@ fn no_copy(
     let (shared, private) = (rt::MemoryClass::Shared, rt::MemoryClass::Private);
     let copy = pin.filter(|_| two_copies).and_then(|pin| {
         let named = Naming::Block(pin.block?);
-        known_at(device, pin.at, length, private, named)
+        let range = known_at(device, pin.at, length, private, named)?;
+        Some(range.kept(Bytes::WrittenByTheMake))
     });
-    let at = |pin: Pin| known_at(device, pin.at, length, shared, Naming::Bytes(first));
+    let at = |pin: Pin| {
+        let range = known_at(device, pin.at, length, shared, Naming::Bytes(first))?;
+        Some(range.kept(Bytes::TheObjects))
+    };
     // Whether the block was known before this make: not a copy made for it.
     let (block, offset, deallocator, known) = match pin.filter(|_| !two_copies).and_then(at) {
         Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
@@ -2183,6 +2190,18 @@ fn by_pointer(
     then: &Then,
     held: Held,
 ) -> Option<(rt::Block, u64)> {
+    // Windows' kernel writes the first byte of each page back as it found it, so the guest, whose
+    // memory it may be, is held meanwhile. Where it cannot be, the pages go to rt as a copy.
+    #[cfg(windows)]
+    let guest = match crate::guest_hold::hold_over_import(len) {
+        Ok(guest) => guest,
+        Err(why) => {
+            let how = (Kind::Merges, None);
+            return copied(device, sel, codes, (at, len), then, &why, how, |uncopied| {
+                refused_uncopied(sel, uncopied);
+            });
+        }
+    };
     let release = holding(released(codes, then, None, (LivePath::Pointer, len)), held);
     let imported = match pointer_refused() {
         Some(error) => Err(error),
@@ -2194,6 +2213,10 @@ fn by_pointer(
         // readable and writable (the device's region, the host's own).
         None => unsafe { (device.rt()).import_host_memory(at, len, Some(release)) },
     };
+    // The kernel has finished probing the pages. The fallback may allocate a copy
+    // and wait for memory, all of which the guest can run through.
+    #[cfg(windows)]
+    drop(guest);
     match imported {
         Ok((block, _)) => {
             crate::answer::count_measure(IMPORTS_POINTER);
@@ -3585,6 +3608,17 @@ impl RtObj<RtBuffer> {
         taken: u64,
     ) -> Option<RtObj<RtTexture>> {
         let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
+            // Over an import of the guest's pages by their pointer, on a GPU that shares the CPU's
+            // memory, rt's make in place writes the texture's bytes back as it found them: the
+            // guest is held meanwhile. Over any other memory nothing is.
+            if self.device.rt().has_unified_memory() {
+                let mut fence = crate::guest_hold::HoldFence::default();
+                let rows = (offset, bytes_per_row);
+                match made.new_texture_in_place_fenced(d, index, rows.0, rows.1, &mut fence) {
+                    Err(rt::Error::Refused(rt::Refusal::TextureNotInPlace { .. })) => {}
+                    answer => return answer,
+                }
+            }
             made.new_texture(d, index, offset, bytes_per_row)
         };
         self.texture_made(sel, descriptor, (offset, bytes_per_row), taken, over)
@@ -4046,8 +4080,9 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// `crate::gpu::device::plane_facts_taken`) is unbuilt: nil ([`Unbuilt::IosurfaceTexture`]), as
     /// rt's texture over a buffer reads one plane; but over plane 0, a format rt holds as its
     /// planes, `RGB8_420_2P` (540), `RGB8_444_2P` (542), `RGB10_420_2P` (543), `YCBCR8_420_2P`
-    /// (500), `YCBCR8_444_2P` (503), `YCBCR10_420_2P` (505) or the `_sRGB` twin of one of those
-    /// three (520, 523, 525), is rt's texture over both planes, plane 1 where the facts place it,
+    /// (500), `YCBCR8_444_2P` (503), `YCBCR10_420_2P` (505), their 4:2:2 and 10-bit 4:4:4 kin
+    /// (502, 506, 507) or the `_sRGB` twin of a converted one (520, 522, 523, 525,
+    /// 526, 527), is rt's texture over both planes, plane 1 where the facts place it,
     /// read by the surface's range and matrix ([`ycbcr_conversion`], which says where it stays
     /// unbuilt), and so is `RGB10A8_2P_XR10` (550), its colour words over plane 0 and its alpha
     /// bytes over plane 1; each nil where rt refuses it, counted under rt's kind. Metal makes such
@@ -4100,15 +4135,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 }
 
 /// The range and matrix of rt's texture of `pf` over plane 0 of a two-plane surface of `facts`
-/// (rt's `Buffer::new_ycbcr_texture`), for the nine formats rt holds as their planes
+/// (rt's `Buffer::new_ycbcr_texture`), for the fifteen formats rt holds as their planes
 /// (`metal2vulkan::metal::format::plane_formats`): `RGB8_420_2P` (540), `RGB8_444_2P` (542) and
 /// `RGB10_420_2P` (543), whose texels are their codes, a ten-bit one over 1023, and `YCBCR8_420_2P`
-/// (500), `YCBCR8_444_2P` (503) and `YCBCR10_420_2P` (505), whose texels are their codes converted
-/// by the range and matrix, and their `_sRGB` twins `YCBCR8_420_2P_sRGB` (520),
-/// `YCBCR8_444_2P_sRGB` (523) and `YCBCR10_420_2P_sRGB` (525), over the same surfaces as their
-/// formats, whose texels are those colours decoded by the sRGB curve. A texture of
-/// `RGB10A8_2P_XR10` (550) reads neither. `None` for any other format, and for 500, 503, 505 or a
-/// twin over a surface whose OSType names no range here or whose matrix has no value here, each of
+/// (500), `YCBCR8_422_2P` (502), `YCBCR8_444_2P` (503), `YCBCR10_420_2P` (505), `YCBCR10_422_2P`
+/// (506) and `YCBCR10_444_2P` (507), whose texels are their codes converted by the range and
+/// matrix, and their `_sRGB` twins (520, 522, 523, 525, 526 and 527, in that order), over
+/// the same surfaces as their formats, whose texels are those colours decoded by the sRGB curve.
+/// A texture of `RGB10A8_2P_XR10` (550) reads neither. `None` for any other format, and for a
+/// converted one over a surface whose OSType names no range here or whose matrix has no value here, each of
 /// which stays unbuilt.
 ///
 /// `RGB10A8_2P_XR10` (550), a format with a second plane of its own
@@ -4145,9 +4180,16 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 ///
 /// The range is the one CoreVideo's `CVPixelBuffer.h` names for the surface's OSType, of the
 /// format's own layout: `'420v'` video and `'420f'` full range for 8-bit 4:2:0, `'444v'` and
-/// `'444f'` for 8-bit 4:4:4, and `'x420'` and `'xf20'` for 10-bit 4:2:0. The matrix is the
-/// surface's `kIOSurfaceYCbCrMatrix`: `ITU_R_601_4`, `ITU_R_709_2` and `ITU_R_2020` are rt's
-/// BT.601, BT.709 and BT.2020. A `YCBCR8_420_2P` texture with no matrix reads as BT.601
+/// `'444f'` for 8-bit 4:4:4, `'422v'` and `'422f'` for 8-bit 4:2:2, `'x420'` and `'xf20'` for
+/// 10-bit 4:2:0, `'x422'` and `'xf22'`
+/// for 10-bit 4:2:2 and `'x444'` and `'xf44'` for 10-bit 4:4:4. Told of Apple2, an arm64 guest's
+/// WindowServer draws a layer over such a 10-bit surface, a frame of a ProRes film among them,
+/// through 505, 506 or 507, and leaves it black where the texture is nil. Of an 8-bit surface it
+/// makes 500, 502 or 503, so `'422v'` and `'422f'` are 502 (measured on an Apple M3 Max under
+/// macOS 27.0.1: the textures `CARenderer` asks for, also where the device says Apple2 is its
+/// highest family). The matrix is the surface's `kIOSurfaceYCbCrMatrix`: `ITU_R_601_4`,
+/// `ITU_R_709_2` and `ITU_R_2020` are rt's BT.601, BT.709 and BT.2020. A `YCBCR8_420_2P` texture
+/// with no matrix reads as BT.601
 /// (docs/graphics-kext/dgpu-oracle.md, Q13). Measured on an Apple M4 Pro under macOS 27.2.1,
 /// three runs over each of `'420v'` and `'420f'` with varying luma and chroma, every texel of
 /// 32 x 16 read as with `ITU_R_601_4`, bit for bit. A `YCBCR8_444_2P` texture does too
@@ -4157,6 +4199,9 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 /// range (read from metal2vulkan's conformance suite at ce1d6ab05b: its Metal side gives a
 /// surface of BT.601 no matrix, as a surface with none reads as BT.601 on an Apple M3 Max under
 /// macOS 27.0.1, and its `'xf20'` cases, whose bound is above, sample such a surface).
+/// Textures of 502, 506, 507, 522, 526 and 527 do as well, and read a surface of
+/// `SMPTE_240M_1995` as one of BT.709 (measured on an Apple M3 Max under macOS 27.0.1: every texel
+/// of 192 x 64 random codes, by a read, bit for bit, each in both ranges).
 /// `SMPTE_240M_1995` is rt's BT.709: Metal reads 500, 503 and 505 with it as with `ITU_R_709_2`,
 /// bit for bit, in both ranges (measured on an Apple M3 Max under macOS 27.0.1: every texel of
 /// 64 x 64 random codes, two patterns, by a read, a nearest sample and a linear one between
@@ -4185,6 +4230,9 @@ pub(crate) fn ycbcr_conversion(
         P::YCBCR84202P | P::YCBCR84202PSRGB => (*b"420v", *b"420f", false, true),
         P::YCBCR84442P | P::YCBCR84442PSRGB => (*b"444v", *b"444f", false, true),
         P::YCBCR104202P | P::YCBCR104202PSRGB => (*b"x420", *b"xf20", false, true),
+        P::YCBCR84222P | P::YCBCR84222PSRGB => (*b"422v", *b"422f", false, true),
+        P::YCBCR104222P | P::YCBCR104222PSRGB => (*b"x422", *b"xf22", false, true),
+        P::YCBCR104442P | P::YCBCR104442PSRGB => (*b"x444", *b"xf44", false, true),
         // RGB10A8_2P_XR10: its texture reads neither (the doc above says why).
         P::RGB10A82PXR10 => return Some((rt::YCbCrRange::Video, rt::YCbCrMatrix::Bt601)),
         _ => return None,
@@ -4422,6 +4470,7 @@ mod tests {
     fn buffers_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let of = |length, options| device.new_buffer_of_length(length, options);
         let of = |length, options| of(length, options);
 
@@ -4912,6 +4961,7 @@ mod tests {
         ];
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let clock = platform.clock();
         let waited = |commands: &RtObj<RtCommandBuffer>| {
@@ -5291,6 +5341,7 @@ mod tests {
     fn a_buffer_s_card_memory_is_a_block_for_buffers_alone_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let refuses = |block, offset, len| {
             let heap = rt::HeapRange { block, offset, len };
             match device.rt().new_heap_buffer(heap, 0, 64) {
@@ -5543,6 +5594,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let of = |length| {
             let made = device.new_buffer_of_length(length, 0);
@@ -5862,9 +5914,10 @@ mod tests {
         assert_eq!(counted(unbuilt), before.2 + 1, "over plane 1: unbuilt");
     }
 
-    /// The `_sRGB` twins of `YCBCR8_420_2P`, `YCBCR8_444_2P` and `YCBCR10_420_2P` (520, 523, 525)
-    /// take over every surface what their formats take (`ycbcr_conversion`), and those of the
-    /// formats rt holds as no planes, 4:2:2 and `YCBCR10_444_2P`, none, with no GPU.
+    /// The converted formats of 4:2:0, 4:2:2 and 4:4:4 at 8 and 10 bits take a range and a matrix
+    /// over the surfaces of their own two OSTypes, and over no other, and their `_sRGB` twins
+    /// (520, 522, 523, 525, 526, 527) over every surface what they take (`ycbcr_conversion`); a
+    /// packed one and 4:2:2's codes, which rt holds as no planes, take none, with no GPU.
     #[test]
     fn srgb_twins_take_their_formats_range_and_matrix() {
         use metal2vulkan::metal::PixelFormat as P;
@@ -5884,8 +5937,21 @@ mod tests {
                 525,
                 [b"x420", b"xf20"],
             ),
+            (P::YCBCR84222P, P::YCBCR84222PSRGB, 522, [b"422v", b"422f"]),
+            (
+                P::YCBCR104222P,
+                P::YCBCR104222PSRGB,
+                526,
+                [b"x422", b"xf22"],
+            ),
+            (
+                P::YCBCR104442P,
+                P::YCBCR104442PSRGB,
+                527,
+                [b"x444", b"xf44"],
+            ),
         ];
-        for os_type in [b"420v", b"420f", b"444v", b"444f", b"x420", b"xf20"] {
+        for os_type in pairs.iter().flat_map(|(_, _, _, own)| *own) {
             for ycbcr_matrix in matrices {
                 let facts = SurfaceFacts {
                     pixel_format: u32::from_be_bytes(*os_type),
@@ -5907,8 +5973,8 @@ mod tests {
                         "{raw} over {os_type:?} of {ycbcr_matrix:?}"
                     );
                 }
-                for twin in [P::YCBCR84222PSRGB, P::YCBCR104222PSRGB, P::YCBCR104442PSRGB] {
-                    assert_eq!(ycbcr_conversion(twin, &facts), None);
+                for unheld in [P::YCBCR104202PPACKED, P::RGB104222P] {
+                    assert_eq!(ycbcr_conversion(unheld, &facts), None);
                 }
             }
         }
@@ -5961,14 +6027,16 @@ mod tests {
         }
     }
 
-    /// Textures of the nine two-plane YCbCr formats rt holds as their planes, over plane 0 of a
+    /// Textures of the fifteen two-plane YCbCr formats rt holds as their planes, over plane 0 of a
     /// 4 x 2 surface a Shared buffer stands for, on the GPU the test holds: `YCBCR8_420_2P` over
     /// `'420v'` and `'420f'` with no matrix, BT.601, BT.709 and BT.2020, `RGB10_420_2P` over an
     /// `'x420'` one of BT.2020 and an `'xf20'` one with no matrix, `RGB8_420_2P` over a
     /// `'420f'` surface, `RGB8_444_2P` over a `'444v'` one of BT.709, `YCBCR8_444_2P` over a
     /// `'444f'` one with no matrix, and `YCBCR10_420_2P` over an `'x420'` one of BT.2020, an
-    /// `'xf20'` one with no matrix and an `'x420'` one with no matrix, and the `_sRGB` twins of the
-    /// last three formats over a `'420v'`, a `'444f'` and an `'x420'` one. Each is made, answers its
+    /// `'xf20'` one with no matrix and an `'x420'` one with no matrix, `YCBCR10_422_2P` over an
+    /// `'x422'` one of BT.709 and an `'xf22'` one with no matrix, `YCBCR10_444_2P` over an `'x444'`
+    /// one with no matrix and an `'xf44'` one of BT.2020, `YCBCR8_422_2P` over a `'422v'` one of
+    /// BT.709 and a `'422f'` one with no matrix, and the `_sRGB` twins of the converted formats over one each. Each is made, answers its
     /// descriptor, carries the surface's range and matrix in its word, BT.601 where the surface has
     /// none (`ycbcr_conversion`), and a kernel's nearest samples read Metal's texels of its planes
     /// (metal2vulkan's `bind::ycbcr_convert`, measured): a format of codes red Cr, green Y and blue
@@ -6170,8 +6238,8 @@ mod tests {
                 let v = v as f64 / 2048.0;
                 // A twin's channel is that value decoded by the sRGB curve.
                 let v = match pf {
-                    520 | 523 | 525 if v <= 0.04045 => v / 12.92,
-                    520 | 523 | 525 => ((v + 0.055) / 1.055).powf(2.4),
+                    520 | 522 | 523 | 525..=527 if v <= 0.04045 => v / 12.92,
+                    520 | 522 | 523 | 525..=527 => ((v + 0.055) / 1.055).powf(2.4),
                     _ => v,
                 };
                 let byte = (v * 255.0).round();
@@ -6211,6 +6279,15 @@ mod tests {
             (520, b"420f", itu709, (full, bt709), 8, (2, 1)),
             (523, b"444f", None, (full, bt601), 8, (4, 2)),
             (525, b"x420", itu2020, (video, bt2020), 10, (2, 1)),
+            (506, b"x422", itu709, (video, bt709), 10, (2, 2)),
+            (506, b"xf22", None, (full, bt601), 10, (2, 2)),
+            (507, b"x444", None, (video, bt601), 10, (4, 2)),
+            (507, b"xf44", itu2020, (full, bt2020), 10, (4, 2)),
+            (526, b"x422", None, (video, bt601), 10, (2, 2)),
+            (527, b"xf44", itu709, (full, bt709), 10, (4, 2)),
+            (502, b"422v", itu709, (video, bt709), 8, (2, 2)),
+            (502, b"422f", None, (full, bt601), 8, (2, 2)),
+            (522, b"422v", None, (video, bt601), 8, (2, 2)),
         ];
         let (gap, unbuilt) = (RtRefusal::Gap.code(), Unbuilt::IosurfaceTexture.code());
         for (pf, os_type, matrix, conversion, bits, chroma) in cases {
@@ -6327,6 +6404,211 @@ mod tests {
             }
         }
         assert_eq!(counted(unbuilt), before + 2, "503 twice, 542 never");
+    }
+
+    /// What a pass draws into a `YCBCR8_422_2P`, `YCBCR10_422_2P` or `YCBCR10_444_2P` texture
+    /// comes back from both planes of its surface, on the GPU the test holds: over each of
+    /// `'422v'`, `'422f'`, `'x422'`, `'xf22'`, `'x444'` and `'xf44'`, 16 x 4 texels, of BT.709 and
+    /// with no matrix (BT.601), a pass clears to one colour and draws another over all but the
+    /// first five columns and the first row, and each plane then holds the codes of the picture,
+    /// within one: luma a texel's own, chroma a texel's own at 4:4:4 and at 4:2:2 the mean of its
+    /// two texels, the pair the drawn edge runs through among them. No byte beside the planes'
+    /// texels changes, and nothing is refused. WindowServer draws a screen recording in one of
+    /// these formats by such a pass.
+    #[test]
+    fn a_picture_drawn_in_4_2_2_and_ten_bit_4_4_4_is_in_both_planes_on_vulkan() {
+        use crate::core::platform::render::{RenderCmd, RenderStage};
+        use crate::core::platform::resource::Library as _;
+        use crate::core::platform::types::{ClearColor, MtlScissorRect};
+        use crate::core::platform::values::{
+            AttachmentDesc, ColorAttachmentDesc, FullRenderPipelineDesc, RenderPassDesc,
+        };
+        const VERT: &[u8] = include_bytes!("../../../../tests/shaders/vert.metallib");
+        const FLAT: &[u8] = include_bytes!("../../../../tests/shaders/render_flat.metallib");
+        const LENGTH: u64 = 4096;
+        const ROW: usize = 256;
+        const CHROMA_AT: usize = 4 * ROW;
+        const SIZE: (usize, usize) = (16, 4);
+        /// The drawn colour's first column, in the middle of a chroma pair, and its first row.
+        const DRAWN_FROM: (usize, usize) = (5, 1);
+        const CLEARED: [f32; 3] = [0.75, 0.25, 0.125];
+        const DRAWN: [f32; 3] = [0.125, 0.5, 0.875];
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let func = |bytes: &[u8], name: &str| {
+            let library = device.new_library(bytes);
+            let library = library.expect("a metallib").expect("a library");
+            library.new_function(name).expect("a function")
+        };
+        let (vert, flat) = (func(VERT, "tri_vert"), func(FLAT, "render_flat"));
+        let color = device.new_buffer_of_length(16, 0).expect("a Shared buffer");
+        let drawn = [DRAWN[0], DRAWN[1], DRAWN[2], 1.0];
+        // SAFETY: a Shared buffer's contents are mapped, 16 bytes long.
+        unsafe {
+            let at = color.contents().as_ptr::<u8>().cast::<[f32; 4]>();
+            at.write_unaligned(drawn);
+        }
+        // The luma, Cb and Cr code of `rgb`, unrounded: 219 and 224 codes of 8 bits about black
+        // and gray in video range, the whole range in full, by the matrix's red and blue weights.
+        let codes = |rgb: [f32; 3], full: bool, matrix: Option<SurfaceMatrix>, up: f64| {
+            let [r, g, b] = rgb.map(f64::from);
+            let (kr, kb) = match matrix {
+                None => (0.299, 0.114),
+                _ => (0.2126, 0.0722),
+            };
+            let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+            let (cb, cr) = ((b - y) / (2.0 - 2.0 * kb), (r - y) / (2.0 - 2.0 * kr));
+            match full {
+                true => [
+                    (256.0 * up - 1.0) * y,
+                    up * (128.0 + 256.0 * cb),
+                    up * (128.0 + 256.0 * cr),
+                ],
+                false => [
+                    up * (16.0 + 219.0 * y),
+                    up * (128.0 + 224.0 * cb),
+                    up * (128.0 + 224.0 * cr),
+                ],
+            }
+        };
+        // Format, OSType, whether of full range, bits, a chroma pair's texels.
+        let formats = [
+            (502, b"422v", false, 8, 2),
+            (502, b"422f", true, 8, 2),
+            (506, b"x422", false, 10, 2),
+            (506, b"xf22", true, 10, 2),
+            (507, b"x444", false, 10, 1),
+            (507, b"xf44", true, 10, 1),
+        ];
+        let gap = RtRefusal::Gap.code();
+        let cases = (formats.iter())
+            .flat_map(|of| [Some(SurfaceMatrix::Itu709), None].map(|matrix| (*of, matrix)));
+        for ((pf, os_type, full, bits, pair), matrix) in cases {
+            let name = format!("{} of {matrix:?}", String::from_utf8_lossy(os_type));
+            let buffer = device.new_buffer_of_length(LENGTH, 0);
+            let buffer = buffer.expect("a Shared buffer");
+            // SAFETY: a Shared buffer's contents are mapped, LENGTH bytes long.
+            unsafe {
+                let at = buffer.contents().as_ptr::<u8>();
+                at.write_bytes(0x5a, LENGTH.to_usize());
+            }
+            let desc = platform.texture_descriptor(&TextureDesc {
+                pixel_format: pf,
+                width: SIZE.0.to_u64(),
+                height: SIZE.1.to_u64(),
+                usage: 0x5,
+                ..TextureDesc::default()
+            });
+            let at = SurfacePlane {
+                plane: 0,
+                offset: 0,
+                bytes_per_row: ROW.to_u64(),
+                planar: true,
+                facts: Some(SurfaceFacts {
+                    pixel_format: u32::from_be_bytes(*os_type),
+                    plane_count: 2,
+                    width: SIZE.0.to_u64(),
+                    height: SIZE.1.to_u64(),
+                    chroma_offset: CHROMA_AT.to_u64(),
+                    chroma_bytes_per_row: ROW.to_u64(),
+                    ycbcr_matrix: matrix,
+                }),
+            };
+            let before = counted(gap);
+            let Some(texture) = buffer.new_texture_over_surface_plane(&desc, at) else {
+                assert_eq!(counted(gap), before + 1, "{name}: refused as rt's gap");
+                eprintln!("SKIPPED {name}: the device holds no second-plane array");
+                continue;
+            };
+            let mut state = FullRenderPipelineDesc::new(&vert, Some(&flat));
+            let target = ColorAttachmentDesc {
+                pixel_format: pf,
+                ..ColorAttachmentDesc::default()
+            };
+            state.fields.colors = vec![(0, target)];
+            let state = device.new_render_pipeline_state_full(&state);
+            let state = state.expect("a render state").expect("a render state");
+            let [red, green, blue] = CLEARED.map(f64::from);
+            let pass = RenderPassDesc::of_color(AttachmentDesc {
+                load_action: 2,
+                clear: ClearColor {
+                    red,
+                    green,
+                    blue,
+                    alpha: 1.0,
+                },
+                ..AttachmentDesc::color(&texture)
+            });
+            let bound = [Some(&color)];
+            let cmds = vec![
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&state),
+                },
+                RenderCmd::SetScissorRect {
+                    rect: MtlScissorRect {
+                        x: DRAWN_FROM.0.to_u64(),
+                        y: DRAWN_FROM.1.to_u64(),
+                        width: (SIZE.0 - DRAWN_FROM.0).to_u64(),
+                        height: (SIZE.1 - DRAWN_FROM.1).to_u64(),
+                    },
+                },
+                RenderCmd::SetBuffers {
+                    stage: RenderStage::Fragment,
+                    buffers: &bound,
+                    offsets: &[0],
+                    range: NsRange::new(0, 1),
+                },
+                RenderCmd::primitives(3, 0, 3),
+            ];
+            render_and_wait_of(&queue, None, &pass, cmds);
+            assert_eq!(counted(gap), before, "{name}: its refusals");
+
+            let mut planes = read(buffer.contents(), LENGTH.to_usize());
+            let bytes = bits / 8 + usize::from(bits == 10);
+            // The code at a byte, whose place then reads as never written.
+            let mut code = |at: usize| {
+                let value = match bytes {
+                    1 => u16::from(planes[at]),
+                    _ => u16::from_le_bytes([planes[at], planes[at + 1]]),
+                };
+                planes[at..at + bytes].fill(0x5a);
+                match bytes {
+                    1 => value,
+                    _ => {
+                        assert_eq!(value & 0x3f, 0, "{name}: a code's six low bits");
+                        value >> 6
+                    }
+                }
+            };
+            let up = f64::from(1_u32 << (bits - 8));
+            let picture = |x: usize, y: usize| {
+                let drawn = x >= DRAWN_FROM.0 && y >= DRAWN_FROM.1;
+                codes(if drawn { DRAWN } else { CLEARED }, full, matrix, up)
+            };
+            for (y, x) in (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (y, x))) {
+                let mut held = vec![(code(y * ROW + x * bytes), picture(x, y)[0], "luma")];
+                if x % pair == 0 {
+                    let at = CHROMA_AT + y * ROW + 2 * (x / pair) * bytes;
+                    for (n, plane) in [(1, "Cb"), (2, "Cr")] {
+                        let sum: f64 = (x..x + pair).map(|x| picture(x, y)[n]).sum();
+                        let mean = sum / f64::from(u32::try_from(pair).expect("1 or 2"));
+                        held.push((code(at + (n - 1) * bytes), mean, plane));
+                    }
+                }
+                for (got, want, plane) in held {
+                    assert!(
+                        (f64::from(got) - want).abs() <= 1.0,
+                        "{name}: {plane} at {x}, {y} is {got}, the picture's {want}"
+                    );
+                }
+            }
+            assert!(
+                planes.iter().all(|&byte| byte == 0x5a),
+                "{name}: a byte beside its planes' texels"
+            );
+        }
     }
 
     /// A kernel's write at a slot of a two-plane texture, over plane 0 of a 4 x 2 surface a Shared
@@ -8406,6 +8688,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let queue = device.new_command_queue().expect("a command queue");
         let page = device.facts().page_size;
         let layout = Layout::from_size_align((3 * page).to_usize(), page.to_usize());
@@ -8474,6 +8757,7 @@ mod tests {
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        crate::pointer_import::check(&device);
         let page = device.facts().page_size;
         let access = [PagesAccess::ReadOnly, PagesAccess::Writable];
         for order in [access, [access[1], access[0]]] {
@@ -9289,6 +9573,235 @@ mod tests {
             "nothing merged back"
         );
         assert_eq!(read(c.copy, 256), [0x22; 256]);
+    }
+
+    /// Threads that write pages without a pause, as a guest's vCPUs do, until they are held.
+    #[cfg(not(target_os = "linux"))]
+    struct Writers {
+        /// The holds that last.
+        holds: Arc<AtomicU64>,
+        /// Whether each writes now.
+        writing: Arc<[AtomicBool; 4]>,
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<Vec<(usize, u32)>>>,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl Writers {
+        /// Four over the `pages` pages of `page` bytes at `first`: each adds 1 again and again to
+        /// the first and the middle word of every fourth page.
+        #[allow(clippy::disallowed_methods)] // a test's helper threads, which call no driver
+        fn over(first: HostPtr, page: u64, pages: u64) -> Writers {
+            let (holds, stop) = (
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let writing: Arc<[AtomicBool; 4]> = Arc::default();
+            let threads = (0..4_u64)
+                .map(|n| {
+                    let (holds, stop) = (Arc::clone(&holds), Arc::clone(&stop));
+                    let writing = Arc::clone(&writing);
+                    let words: Vec<usize> = (n..pages)
+                        .step_by(4)
+                        .flat_map(|p| [p * page, p * page + page / 2])
+                        .map(|at| first.wrapping_add(at).as_ptr::<u32>().addr())
+                        .collect();
+                    std::thread::spawn(move || {
+                        let mut sums: Vec<(usize, u32)> =
+                            words.into_iter().map(|at| (at, 0)).collect();
+                        // SAFETY: a word of the test's own pages, which this thread alone writes.
+                        let word = |at: usize| std::ptr::with_exposed_provenance_mut::<u32>(at);
+                        for (at, sum) in &mut sums {
+                            // SAFETY: as above.
+                            *sum = unsafe { word(*at).read_volatile() };
+                        }
+                        let me = &writing[usize::try_from(n).expect("small")];
+                        while !stop.load(Ordering::SeqCst) {
+                            for some in sums.chunks_mut(64) {
+                                if holds.load(Ordering::SeqCst) != 0 {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                                me.store(true, Ordering::SeqCst);
+                                if holds.load(Ordering::SeqCst) == 0 {
+                                    for (at, sum) in some {
+                                        // SAFETY: as above.
+                                        unsafe {
+                                            let at = word(*at);
+                                            at.write_volatile(at.read_volatile().wrapping_add(1));
+                                        }
+                                        *sum = sum.wrapping_add(1);
+                                    }
+                                }
+                                me.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        sums
+                    })
+                })
+                .collect();
+            Writers {
+                holds,
+                writing,
+                stop,
+                threads,
+            }
+        }
+
+        /// A host's way to hold them, which where `true` waits until none writes; where `holds`
+        /// is false it answers yes and holds none.
+        fn hold(&self, holds: bool) -> crate::guest_hold::HoldFn {
+            let (count, writing) = (Arc::clone(&self.holds), Arc::clone(&self.writing));
+            Arc::new(move |on| {
+                match (holds, on) {
+                    (false, _) => {}
+                    (true, false) => {
+                        count.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    (true, true) => {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        while writing.iter().any(|w| w.load(Ordering::SeqCst)) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                true
+            })
+        }
+
+        /// Ends them: how many words hold another sum than what was added to them.
+        fn lost(self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            (self.threads.into_iter())
+                .flat_map(|t| t.join().expect("a writer"))
+                .filter(|&(at, sum)| {
+                    let word = std::ptr::with_exposed_provenance::<u32>(at);
+                    // SAFETY: the test's own pages, which no thread writes any more.
+                    unsafe { word.read_volatile() != sum }
+                })
+                .count()
+        }
+    }
+
+    /// The host lets its guest run before the fallback for a refused pointer begins.
+    /// The refusal is counted on entry to the fallback, before it allocates the copy.
+    #[cfg(windows)]
+    #[test]
+    fn the_guest_runs_while_a_refused_pointer_is_copied_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let before = counted(IMPORTS_REFUSED);
+        let observed = Arc::new(AtomicU64::new(u64::MAX));
+        let at_release = Arc::clone(&observed);
+        let guest = crate::guest_hold::guest(Some(Arc::new(move |hold| {
+            if !hold {
+                at_release.store(counted(IMPORTS_REFUSED), Ordering::Release);
+            }
+            true
+        })));
+        let copy = over_a_copy(&device, false);
+        drop(guest);
+        assert_eq!(observed.load(Ordering::Acquire), before);
+        assert_eq!(counted(IMPORTS_REFUSED), before + 1);
+        assert_eq!(copy.buffer.contents(), copy.pages);
+        assert_eq!(read(copy.pages, 64), [0x11; 64]);
+    }
+
+    /// Off Linux, on the GPU the test holds: while the pages of a 1920 by 1080 picture are given to
+    /// the GPU by their pointer, 24 times, without a texture and with one made over them, four
+    /// threads write them without a pause, as a guest's do. No write is lost where the host holds
+    /// them (`crate::guest_hold`), beside a thread for each of the host's CPUs that keeps it busy
+    /// too. The test says how many words lost a write under a host that says it holds them and does
+    /// not, and how long the holds were.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a test's helper threads, which call no driver
+    fn no_write_of_the_guest_is_lost_as_its_pages_go_to_the_gpu_on_vulkan() {
+        use crate::guest_hold::{HELD_CODE, HELD_MOST_CODE, HOLDS_CODE};
+
+        const PITCH: u64 = 1920 * 4;
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let page = device.facts().page_size;
+        let length = (PITCH * 1080).next_multiple_of(page);
+        let (first, _) = test_pages(&device, length / page);
+        for run in 0..8 {
+            let (textured, busy, holds) = (run & 4 != 0, run & 2 != 0, run & 1 != 0);
+            let done = Arc::new(AtomicBool::new(false));
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            let load: Vec<_> = (0..if busy { cpus } else { 0 })
+                .map(|_| {
+                    let done = Arc::clone(&done);
+                    std::thread::spawn(move || {
+                        while !done.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            let writers = Writers::over(first, page, length / page);
+            let guest = crate::guest_hold::guest(Some(writers.hold(holds)));
+            let before = [HOLDS_CODE, HELD_CODE].map(counted);
+            for _ in 0..24 {
+                let known = import_known(
+                    &device,
+                    "a test's view",
+                    first,
+                    length,
+                    PagesAccess::Writable,
+                    || {},
+                );
+                let (block, _, address) = known.expect("an import known to the device");
+                // SAFETY: the region's pages, which live to the test's end.
+                let bytes = unsafe { HostRange::new(first, length) };
+                let buffer = device.new_buffer(BufferDesc {
+                    length,
+                    options: vec![OptionSet::ResourceOptions(0)],
+                    pinned_gpu_address: Some(address),
+                    pin_block: None,
+                    contents: Some(bytes),
+                    no_copy: true,
+                    deallocator: None,
+                    zero_from: None,
+                });
+                let buffer = buffer.expect("a buffer in the block");
+                if textured {
+                    let descriptor = platform.texture_descriptor(&TextureDesc {
+                        pixel_format: 80,
+                        width: 1920,
+                        height: 1080,
+                        usage: 0x1,
+                        ..TextureDesc::default()
+                    });
+                    let texture = buffer.new_texture(&descriptor, 0, PITCH);
+                    drop(texture.expect("a texture over the buffer"));
+                }
+                drop(buffer);
+                drop(device.known_blocks().forget(block.id));
+            }
+            drop(guest);
+            let lost = writers.lost();
+            done.store(true, Ordering::Relaxed);
+            for thread in load {
+                thread.join().expect("a busy thread");
+            }
+            let [times, us] = [HOLDS_CODE, HELD_CODE].map(counted);
+            eprintln!(
+                "{}, {}, {}: {lost} words lost a write; the guest held {} times, {} us in all, the \
+                 longest so far {} us",
+                if textured {
+                    "import and texture"
+                } else {
+                    "import"
+                },
+                if busy { "busy" } else { "quiet" },
+                if holds { "held" } else { "not held" },
+                times - before[0],
+                us - before[1],
+                counted(HELD_MOST_CODE),
+            );
+            assert!(!holds || lost == 0, "{lost} words lost a write");
+        }
     }
 
     /// On the GPU the test holds: an image for views in place over a buffer that lies in a copy of
@@ -10845,6 +11358,154 @@ mod tests {
                 [0xff, 0, 0, 0xff].repeat(64),
                 "row {y} merged back"
             );
+        }
+    }
+
+    /// On the GPU the test holds: a texture over a buffer whose offset and rows are multiples of 16
+    /// bytes, an Apple GPU's linear alignment, and of no larger power of two reads the buffer's
+    /// bytes and writes them, whatever pitch the device's own linear images take: a blit out of it, a
+    /// kernel's write and a render pass's clear, over a Shared buffer, and over a Private one read
+    /// back through a blit of the buffer. No byte between the rows, before the first or past the last
+    /// changes. An arm64 guest's bundle makes such textures (`RgfxBuffer.mm`,
+    /// `rgfxAtLinearAlignment:`).
+    #[test]
+    fn a_texture_at_16_byte_rows_reads_and_writes_its_buffer_on_vulkan() {
+        use crate::core::platform::resource::Library as _;
+        use crate::core::platform::types::{ClearColor, MtlOrigin, MtlSize};
+        use crate::core::platform::values::{AttachmentDesc, RenderPassDesc};
+
+        const TEXWRITE: &[u8] =
+            include_bytes!("../../../../tests/shaders/compute_texwrite.metallib");
+        /// 37 RGBA8 texels, 148 bytes, in rows of 176 from byte 48.
+        const WIDTH: usize = 37;
+        const HEIGHT: usize = 9;
+        const OFFSET: usize = 48;
+        const PITCH: usize = 176;
+        const LENGTH: usize = 4096;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let library = device.new_library(TEXWRITE);
+        let library = library.expect("a metallib").expect("a library");
+        let function = library.new_function("tex_write");
+        let function = function.expect("a function");
+        let write = device.new_compute_pipeline_state_for_function(Some(&function));
+        let write = write.expect("a compute state").expect("a compute state");
+        let shared = || {
+            let made = device.new_buffer_of_length(LENGTH.to_u64(), 0);
+            made.expect("a Shared buffer")
+        };
+        let size = MtlSize::new(WIDTH.to_u64(), HEIGHT.to_u64(), 1);
+        // The buffer's bytes with each texel's, 4 bytes, as `texel` gives them.
+        let bytes_with = |filled: &[u8], texel: &dyn Fn(u8, u8) -> [u8; 4]| {
+            let mut bytes = filled.to_vec();
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let at = OFFSET + y * PITCH + 4 * x;
+                    let (x, y) = (u8::try_from(x).unwrap(), u8::try_from(y).unwrap());
+                    bytes[at..at + 4].copy_from_slice(&texel(x, y));
+                }
+            }
+            bytes
+        };
+        for storage in [0_u64, 0x20] {
+            // What the CPU wrote, each byte its place's.
+            let filled: Vec<u8> = (0..LENGTH)
+                .map(|at| u8::try_from((at * 7 + at / 251) % 256).unwrap())
+                .collect();
+            let (source, back, out) = (shared(), shared(), shared());
+            // SAFETY: the Shared buffer's contents are mapped, LENGTH bytes long.
+            unsafe {
+                let to = source.contents().as_ptr::<u8>();
+                to.copy_from_nonoverlapping(filled.as_ptr(), LENGTH);
+            }
+            let buffer = device.new_buffer_of_length(LENGTH.to_u64(), storage);
+            let buffer = buffer.expect("the buffer");
+            let whole = |from: &RtObj<RtBuffer>, to: &RtObj<RtBuffer>| {
+                blit_and_wait(
+                    &queue,
+                    vec![BlitCmd::CopyBufferToBuffer {
+                        source_buffer: Some(from),
+                        source_offset: 0,
+                        destination_buffer: Some(to),
+                        destination_offset: 0,
+                        size: LENGTH.to_u64(),
+                    }],
+                );
+            };
+            let bytes_now = || {
+                whole(&buffer, &back);
+                read(back.contents(), LENGTH)
+            };
+            whole(&source, &buffer);
+            let descriptor = platform.texture_descriptor(&TextureDesc {
+                pixel_format: 70,
+                width: WIDTH.to_u64(),
+                height: HEIGHT.to_u64(),
+                usage: 0x7,
+                resource_options: Some(storage),
+                ..TextureDesc::default()
+            });
+            let texture = buffer.new_texture(&descriptor, OFFSET.to_u64(), PITCH.to_u64());
+            let texture = texture.expect("a texture over the buffer");
+
+            // Read: its texels are the buffer's bytes at the rows.
+            let row = 4 * WIDTH;
+            blit_and_wait(
+                &queue,
+                vec![BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(&texture),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: size,
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    destination_bytes_per_row: row.to_u64(),
+                    destination_bytes_per_image: (row * HEIGHT).to_u64(),
+                    options: None,
+                }],
+            );
+            let rows: Vec<u8> = (0..HEIGHT)
+                .flat_map(|y| &filled[OFFSET + y * PITCH..][..row])
+                .copied()
+                .collect();
+            assert_eq!(read(out.contents(), rows.len()), rows, "read, {storage:#x}");
+
+            // A kernel's write.
+            compute_and_wait(
+                &queue,
+                vec![
+                    ComputeCmd::SetComputePipelineState {
+                        state: Some(&write),
+                    },
+                    ComputeCmd::SetTexture {
+                        texture: Some(&texture),
+                        index: 0,
+                    },
+                    ComputeCmd::DispatchThreads {
+                        threads_per_grid: size,
+                        threads_per_threadgroup: MtlSize::new(8, 1, 1),
+                    },
+                ],
+            );
+            let written = bytes_with(&filled, &|x, y| [x, y, 0x80, 0xff]);
+            assert_eq!(bytes_now(), written, "a kernel's write, {storage:#x}");
+
+            // A render pass's clear.
+            let pass = RenderPassDesc::of_color(AttachmentDesc {
+                load_action: 2,
+                clear: ClearColor {
+                    red: 1.0,
+                    alpha: 1.0,
+                    ..ClearColor::default()
+                },
+                ..AttachmentDesc::color(&texture)
+            });
+            render_and_wait_of(&queue, None, &pass, vec![]);
+            let cleared = bytes_with(&filled, &|_, _| [0xff, 0, 0, 0xff]);
+            assert_eq!(bytes_now(), cleared, "a pass's clear, {storage:#x}");
         }
     }
 

@@ -31,10 +31,15 @@ pub mod core;
 pub mod device_choice;
 pub mod exit_gate;
 pub mod gpu;
+pub mod guest_hold;
+#[cfg(any(test, feature = "testkit"))]
+mod held_card;
 #[cfg(target_os = "linux")]
 pub mod host_gpus;
 pub mod os;
 pub mod pacing;
+#[cfg(any(test, feature = "testkit"))]
+pub mod pointer_import;
 pub mod recorder;
 pub mod rt_platform;
 pub mod stamp;

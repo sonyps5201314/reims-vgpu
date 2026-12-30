@@ -112,6 +112,7 @@
 #include "RgfxTextureWord.hpp"
 #include "reims_graphics_wire.h"
 #include "rgfx_argument_reply.hpp"
+#include "rgfx_test_pool.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 #include "texture_words.hpp"
 #import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
@@ -277,10 +278,15 @@ void syncAsCommitted(std::initializer_list<id> textures);
 // An Apple GPU's device that sizes a heap's buffers as the M3 Max under macOS 27.0.1 does in a
 // Shared heap: its length, 256-byte aligned (oracle_bundle Apple heap.shared).
 @interface RgfxAppleHeapDevice : RgfxAppleFamilyDevice
+@property(nonatomic, readonly) BOOL hasUnifiedMemory; // YES: no Shared heap leaves the pool
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
                                             options:(MTLResourceOptions)options;
 @end
 @implementation RgfxAppleHeapDevice
+- (BOOL)hasUnifiedMemory
+{
+	return YES;
+}
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
                                             options:(MTLResourceOptions)options
 {
@@ -748,51 +754,6 @@ void test_device_buffers_answer_as_metal()
 	while (fx.ring.next(&h, &drain)) {
 	}
 }
-
-// The kext's blocks of the Shared pool, for a pool source: each block of the size asked, zero, at
-// the next offset of the pool from its second 64 KiB (its first another process's), at the GPU
-// address `gpuBase` plus its offset where `gpuBase` is set, else none; no block where `refuse`.
-struct TestPoolKext {
-	bool refuse = false;
-	uint64_t gpuBase = 0;
-	std::map<uint64_t, std::vector<uint8_t>> blocks; // by offset in the pool
-	uint64_t next = RgfxPoolSlabSource::kUnit;
-	std::set<uint64_t> combined; // the offsets of the blocks mapped write-combined
-	static int takeWriteCombined(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
-	                             uint64_t *gpu_address)
-	{
-		const int kr = take(context, size, bytes, offset, gpu_address);
-		if (kr == KERN_SUCCESS)
-			static_cast<TestPoolKext *>(context)->combined.insert(*offset);
-		return kr;
-	}
-	static int take(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
-	                uint64_t *gpu_address)
-	{
-		TestPoolKext *k = static_cast<TestPoolKext *>(context);
-		if (k->refuse)
-			return KERN_NO_SPACE;
-		*offset = k->next;
-		k->next += size;
-		k->blocks[*offset].assign(size, 0);
-		*bytes = k->blocks[*offset].data();
-		*gpu_address = k->gpuBase != 0 ? k->gpuBase + *offset : 0;
-		return KERN_SUCCESS;
-	}
-	static void give(void *context, uint64_t offset)
-	{
-		static_cast<TestPoolKext *>(context)->blocks.erase(offset);
-	}
-	RgfxPoolMemory calls()
-	{
-		RgfxPoolMemory memory;
-		memory.context = this;
-		memory.take = &TestPoolKext::take;
-		memory.takeWriteCombined = &TestPoolKext::takeWriteCombined;
-		memory.give = &TestPoolKext::give;
-		return memory;
-	}
-};
 
 // A buffer its maker only writes (the OpenGL renderer's stream buffers) lies in a pool block of its
 // own, mapped write-combined; the host's heap and buffer and the buffer's own options are those
@@ -5801,6 +5762,27 @@ void test_sampler_routing()
 		CHECK(bias == desc.lodBias && whole.ext.reduction_mode == (uint32_t)desc.reductionMode);
 	else
 		CHECK(bias == 0.0f && whole.ext.reduction_mode == 0);
+
+	// Metal's undeclared cubic filter (rgfxFilterOf).
+	desc.minFilter = desc.magFilter = static_cast<MTLSamplerMinMagFilter>(2);
+	const RgfxSamplerParams cubic = RgfxSamplerParamsOf(desc);
+#if defined(__arm64__)
+	const uint32_t filter = MTLSamplerMinMagFilterLinear;
+#else
+	const uint32_t filter = 2;
+#endif
+	CHECK(cubic.min_filter == filter && cubic.mag_filter == filter);
+}
+
+// The format MPS is told of a texture (rgfxFormatForMps): RGBA16Float for each XR10 format a layer
+// can have, the _sRGB twins too, as MPS ends the process at any of them, and every other its own.
+void test_format_for_mps()
+{
+	for (NSUInteger format = 0; format < 800; format++) {
+		const bool xr10 = format >= 552 && format <= 555;
+		const auto told = rgfxFormatForMps(static_cast<MTLPixelFormat>(format));
+		CHECK(told == (xr10 ? MTLPixelFormatRGBA16Float : static_cast<MTLPixelFormat>(format)));
+	}
 }
 
 // A depth/stencil wrapper's create routes an RGFX_CMD_DEPTH_STENCIL_CREATE,
@@ -19032,6 +19014,83 @@ void test_buffer_texture_linear_alignment()
 	}
 }
 
+// An Apple GPU's device over a host whose GPU lays linear rows 256 bytes apart, as RADV does: an
+// arm64 guest's on such a host.
+@interface RgfxAppleWideRowsDevice : RgfxAppleHeapDevice
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format;
+@end
+@implementation RgfxAppleWideRowsDevice
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+	(void)format;
+	return 256;
+}
+@end
+
+// Under an Apple GPU's rules a 2D texture over a buffer, by the public form and the linear SPI, is
+// made at every offset and pitch that is a multiple of the 16 bytes an Apple silicon Mac answers,
+// whatever alignment the device answers of its host's GPU, its create carrying both; off 16 bytes
+// it is nil and posts nothing.
+void test_apple_textures_over_a_buffer_take_rows_at_16_bytes()
+{
+	Fixture fx;
+	std::vector<uint8_t> memory(0x4000, 0);
+	id apple = [RgfxAppleWideRowsDevice new]; // held: a buffer keeps its device weakly
+	const NSUInteger offsets[] = {0, 4, 8, 16, 48, 256};
+	const NSUInteger pitches[] = {148, 152, 160, 176, 192, 256};
+	for (const MTLResourceOptions storage :
+	     {MTLResourceStorageModeShared, MTLResourceStorageModeManaged}) {
+		@autoreleasepool {
+			RgfxBuffer *buf = [RgfxBuffer bufferOverHostMemoryWithContents:memory.data()
+			                                                  regionOffset:0x10000
+			                                                        length:memory.size()
+			                                                       options:storage
+			                                                   deallocator:nil
+			                                                        device:(id<MTLDevice>)apple
+			                                                    serializer:&fx.ser];
+			CHECK(buf != nil);
+			drainRing(fx.ring);
+			// 37 texels of 4 bytes a row: 148 bytes.
+			MTLTextureDescriptor *desc =
+			    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+			                                                       width:37
+			                                                      height:9
+			                                                   mipmapped:NO];
+			desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+			desc.storageMode = buf.storageMode;
+			id<RgfxMetalBufferInternals> spi = (id<RgfxMetalBufferInternals>)buf;
+			for (const NSUInteger offset : offsets) {
+				for (const NSUInteger pitch : pitches) {
+					drainRing(fx.ring); // the last place's textures' destroys
+					const bool made = offset % 16 == 0 && pitch % 16 == 0;
+					id<MTLTexture> plain = [buf newTextureWithDescriptor:desc
+					                                             offset:offset
+					                                        bytesPerRow:pitch];
+					CHECK((plain != nil) == made);
+					if (made) {
+						CHECK(plain.bufferOffset == offset && plain.bufferBytesPerRow == pitch);
+						auto m = expectMessage<RgfxTextureFromBuffer>(fx.ring,
+						                                              RGFX_CMD_TEXTURE_FROM_BUFFER);
+						CHECK(m.offset == offset && m.bytes_per_row == pitch);
+					}
+					id<MTLTexture> linear = [spi newLinearTextureWithDescriptor:desc
+					                                                     offset:offset
+					                                                bytesPerRow:pitch
+					                                              bytesPerImage:pitch * 9];
+					CHECK((linear != nil) == made);
+					if (made) {
+						auto m = expectMessage<RgfxLinearTextureFromBuffer>(
+						    fx.ring, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER);
+						CHECK(m.offset == offset && m.bytes_per_row == pitch);
+					}
+					CHECK(ringEmpty(fx.ring));
+				}
+			}
+		}
+		drainRing(fx.ring);
+	}
+}
+
 // didModifyData of a texture over a Managed buffer, the plain form's, the linear form's and a view's,
 // tells the host the whole buffer (BUFFER_DID_MODIFY_RANGE of all of it), as Metal's uploads it to
 // the GPU's copy (the AMD 5300M's two copies, `oracle_storage AMD didmodify length` and `nocopy`);
@@ -29876,6 +29935,7 @@ int main(int argc, char **argv)
 		test_view_keeps_its_texture();
 		test_texture_resource_ids();
 		test_sampler_routing();
+		test_format_for_mps();
 		test_depth_stencil_routing();
 		test_heap_routing_and_suballoc();
 		test_resource_guards();
@@ -30009,6 +30069,7 @@ int main(int argc, char **argv)
 		test_buffer_texture_slices();
 		test_buffer_texture_did_modify_data_tells_the_host();
 		test_buffer_texture_linear_alignment();
+		test_apple_textures_over_a_buffer_take_rows_at_16_bytes();
 		test_managed_texture_cpu_copy();
 		test_managed_texture_reads_on_unified_memory();
 		test_managed_texture_asks_the_host_its_place();

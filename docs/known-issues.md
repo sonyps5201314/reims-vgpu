@@ -328,6 +328,23 @@ blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the h
 macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
 workaround.
 
+## An Apple silicon VM can have no sound on an M3 with Linux
+
+On an M3 Mac that runs Linux, an Apple silicon VM had no sound and could be very slow
+([issue 426](https://github.com/steelbrain/reims-vgpu/issues/426)). The processor counts time at
+1 GHz there, and macOS is made for the 24 MHz of a Mac. reims-ctl now has macOS count at 24 MHz on
+such a computer. You need to do nothing but update reims-ctl, shut the VM down and start it again. A
+suspended VM needs that too. We tried it on another kind of computer with that rate set, not on an
+M3.
+
+It knows the macOS versions from 14.0 to 27.3.1. On a later one it may not work, and the VM then has
+no sound and can be slow, as before: `reims-ctl start` says so, and a newer reims-vgpu may be able
+to.
+
+Asking for the time takes a program longer on such a computer, about 0.3 microseconds in our test
+instead of 0.02. You would notice it only in a program that asks for the time millions of times a
+second.
+
 ## A USB audio interface may not play in a VM on a Windows host
 
 On a Windows host, a USB audio interface, sound card or headset that you give a VM with
@@ -337,6 +354,11 @@ QEMU, which handled the sound too late. In our tests on a busy Windows computer,
 software now plays, but its sound still breaks up, at times for seconds. We haven't tried a real
 device on a Windows host. On a Linux host, the one device that has played in our tests was made in
 software too.
+
+On a Windows host a sound also sometimes doesn't start at all: the app plays, and nothing comes out
+of the device. This happens on a computer with nothing else to do, too. macOS gives up on the device
+where it takes too long to answer as a sound starts, which it does while the processor runs at a low
+speed. Start the sound again; sometimes it takes several tries. We don't have a fix.
 
 If your device's sound breaks up, use it through Windows instead: take it back with `reims-ctl usb
 VM --remove DEVICE`, choose it as Windows' sound output, and play through the VM's own sound device.
@@ -445,6 +467,28 @@ makes some attacks on macOS harder. An x86-64 CPU has nothing like it. There an 
 the same macOS, on Rootstock and emulated, but its CPU signs nothing and every check passes, because
 working out each signature makes a VM slower. On an Apple silicon Mac, in macOS or Linux, a VM uses the
 Mac's own pointer authentication.
+
+## A program or macOS can crash in an Apple silicon VM on Rootstock, in rare cases
+
+This version of [Rootstock](https://github.com/steelbrain/rootstock), which runs Apple silicon
+(arm64) VMs on an x86-64 computer, has a fault: in rare cases a program in the VM, or macOS itself,
+can crash or misbehave. We haven't seen it happen in a VM, but it could also save wrong data. A
+later version of reims-ctl will fix it.
+
+Until then, keep a backup of such a VM: shut it down and copy its folder, without the file
+`translated-code`. Keep important work outside the VM too. If a program crashes or misbehaves, start
+it again; if macOS does, restart the VM. `reims-ctl show NAME` says whether Rootstock runs your VM.
+
+## An Apple silicon VM on Rootstock takes at most 32 GB of memory
+
+Apple silicon (arm64) VMs take at most 32 GB for now where
+[Rootstock](https://github.com/steelbrain/rootstock) runs them, and reims-ctl doesn't start one that
+has more. Lower **Memory** in its settings, or run `reims-ctl set NAME --memory 32G`.
+
+## An iOS simulator's first start can take several minutes on Rootstock
+
+In an Apple silicon (arm64) VM that [Rootstock](https://github.com/steelbrain/rootstock) runs, the
+first start of an iOS simulator can take several minutes.
 
 ## Safari pages can hang in an emulated Apple silicon VM
 
@@ -752,12 +796,22 @@ when it asks for more. When the guest lets go of some, QEMU gives it back once i
 for 5 seconds. On a computer with integrated graphics, the rest of the guest's graphics memory
 comes from the host's RAM too, and in our tests a VM used up to 2.5 GiB for graphics beyond its own
 RAM. An app that asks for more can take more, so leave your host at least that much beyond what you
-give the VM.
+give the VM. If that would leave your computer less than 2 GB, the VM's start tells you.
 
 The VM's own RAM isn't given back while the VM runs, even when macOS frees it. On a Linux host QEMU
 holds all of it from the start. On a Windows host it takes all of it within seconds of the start, or,
 once only a quarter of the computer's memory is free, what macOS has used so far; on a Mac it holds
 all that macOS has used so far. Shut the VM down to get it back.
+
+## Linux can end a VM when memory runs short
+
+When your programs need more memory than the computer has, Linux ends one of them, and a VM is often
+the largest. The VM then stops as if its power were cut, and what you hadn't saved in it is lost. The
+app says so on the VM's page, and so do `reims-ctl show NAME` and `reims-ctl list`. Close programs
+before you start the VM again, or lower **Memory** in its settings.
+
+reims-ctl asks Linux to end the VM last. Some systems don't follow that, as when systemd-oomd watches
+all of your programs as one group.
 
 ## An app can pause when it asks for a lot of graphics memory at once
 
@@ -1233,25 +1287,23 @@ A running VM keeps the graphics driver it started with. If you update the driver
 meantime, heavy GPU work that a program in the VM asks for the first time can fail. Once that has
 happened, `reims-ctl show` usually tells you: shut the VM down and start it again.
 
-## A write to a texture's memory can be lost in a rare case
+## A program's change to memory it shares with the GPU can be lost, in a very rare case
 
-On some hosts, making a texture over the guest's own memory copies that memory out and back: the
-GPU driver lays the texture out first, and we copy the bytes back over it. The copy takes well
-under 4 ms. A write the guest makes to those bytes in that time is lost, and a read may see other
-bytes, where a real Mac keeps the write and reads the guest's bytes. The guest's usual writes wait
-for the copy: a write under a lock of the surface for writing, the writes of the thread that made a
-texture over a buffer once the make returns, and `replaceRegion:` of a Managed texture. What still
-loses a write is another thread writing those bytes with no lock during the copy, or a device other
-than the CPU (another device's DMA) writing them then. A lock for reading waits for nothing, so a
-read under it during the copy may see other bytes. We have seen no app do any of these.
+A program can let the GPU use a part of its own memory. On some computers, a few bytes of that memory
+are written back a moment after they were read while this is set up. If another thread of the program
+changes the same bytes in just that moment, usually a few milliseconds, its change is lost. You could
+then see a wrong spot in a picture. We have seen no program run into it, and there is nothing you need
+to do. Where we can, the VM's CPUs stand still for that moment, so that nothing can be lost.
 
-| Host | Copies the memory out and back |
+| Your VM | Can a change be lost? |
 |---|---|
-| A Mac | each such texture |
-| Windows, with an integrated GPU | each such texture |
-| Linux, with an Intel integrated GPU | few: those over memory in more than 1,024 pieces, and all of them where you have no access to `/dev/udmabuf` |
-| Linux, with an AMD integrated GPU | none we have seen |
-| A discrete GPU | none |
+| On Linux with an AMD or NVIDIA graphics card, or AMD's integrated graphics | We have seen no case |
+| On Linux with Intel's integrated graphics | Only while a program makes a texture over memory in more than 1,024 pieces, which is rare, or over any memory if you have no access to `/dev/udmabuf` |
+| An Intel (x86-64) VM on Windows, or any VM on a Mac | No, its CPUs stand still. Only if your computer is so busy that they can't be stopped in time |
+| An Apple silicon VM on Windows | Yes, in rare cases, while a program gives memory to the GPU: its CPUs can't be stopped there |
+
+If you want to know whether it could have happened in your VM, look for `guest-not-held` or
+`guest-holds-ran-out` in QEMU's log.
 
 ## A shader can still reach memory an app freed, for a few seconds
 

@@ -5,7 +5,7 @@
 //! Data volume by EACS, which deletes the LocalPolicy the VM boots with and NVRAM's policy nonces,
 //! and resets the VM; booted again as it is, the VM stops in Ambrosia (`can't read the boot
 //! objects`). reims-restore's finish ([`finish_eacs`]) puts back what EACS deleted, or, where the
-//! boot failed or was cut short, puts the VM back as the restore left it for one more first boot
+//! boot failed or was cut short (`cut_short`), puts the VM back as the restore left it for one more first boot
 //! where the restore kept a clone of its disk, and gives up where it kept none.
 //! The restore's copies in the VM's directory, `isc.pre-eacs` and `aux.pre-eacs`, mark a VM whose
 //! first boot is left ([`left`]); the finish removes them once the VM is ready.
@@ -31,7 +31,7 @@
 //!
 //! What the guest's kernel wrote to its console at a first boot is in the VM's serial log too
 //! (crate::qemu), whatever its logs are set to. Where macOS stopped with an error there, a kernel
-//! panic, which resets the VM, the log is what says so ([`panic`]), to the user and in a report; it
+//! panic, which resets the VM, the log is what says so ([`panic()`]), to the user and in a report; it
 //! goes once such a boot ends well ([`finish`]).
 //!
 //! [`finish_eacs`]: reims_restore::pipeline::finish_eacs
@@ -44,7 +44,7 @@ use crate::vm::Vm;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use reims_restore::pipeline::{Finish, GiveUp, eraser_crashed};
+use reims_restore::pipeline::{EACS_DISK, Finish, GiveUp, eraser_crashed};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -98,6 +98,25 @@ pub const NO_UPDATES: &str = "turn off automatic updates in this macOS (System S
                               Software Update): macOS can't update itself inside an Apple silicon \
                               VM. For a newer macOS, shut the VM down and run reims-ctl upgrade";
 
+/// Whether something other than macOS's own reset ended the first boot of the stopped `vm` that ran
+/// last, a stop, the window's close, a kill or a power cut among them, or a panic, whose reset is no
+/// sign of a boot that did its work: by the QEMU log of that run, which each start begins anew after
+/// the finish. QEMU writes the line of the guest's reset there itself ([`RESET_BY_GUEST`]), so a
+/// boot is known to have ended well with no command left to wait on it. False where the log holds no
+/// run, as where its file is gone: then what the disk says counts, and no VM stays unfinished for a
+/// lost log.
+fn cut_short(vm: &Vm) -> bool {
+    let log = vm.qemu_log();
+    // The library's lines as it exits come after the reset's.
+    let end = crate::logs::read_tail(&log, 1 << 20).unwrap_or_default();
+    let reset = String::from_utf8_lossy(&end).contains(RESET_BY_GUEST);
+    let ran = runtime::run_log(&log).lines().any(|l| l.trim() == "----");
+    ran && (!reset || panic(vm).is_some())
+}
+
+/// QEMU's line of a reset the guest asked for, in its log (vendor/qemu's `system/runstate.c`).
+const RESET_BY_GUEST: &str = "VM reset asked for: guest-reset";
+
 /// What macOS's kernel said as it stopped with an error, its panic, at the first boot of `vm` that
 /// ended last: the first such line of the serial log, which holds that boot's console alone, without
 /// the kernel's addresses before it and cut to [`PANIC_LEN`]. None where the log tells of none.
@@ -116,7 +135,7 @@ pub fn panic(vm: &Vm) -> Option<String> {
     })
 }
 
-/// The most characters of a panic that [`panic`] gives.
+/// The most characters of a panic that [`panic()`] gives.
 const PANIC_LEN: usize = 160;
 
 /// What hears the finish's outcome before QEMU starts, with the start's `progress`: its error
@@ -130,7 +149,7 @@ pub fn finish(vm: &Vm, go: &mut Go, progress: &mut dyn FnMut(&str)) -> Result<()
     if !left(vm) {
         return Ok(());
     }
-    let done = match reims_restore::pipeline::finish_eacs(&vm.dir) {
+    let done = match reims_restore::pipeline::finish_eacs(&vm.dir, cut_short(vm)) {
         Ok(done) => done,
         Err(e) => return Err(unfinished(vm, e)),
     };
@@ -223,7 +242,7 @@ pub fn wait_on(
 ) -> Result<Option<Started>> {
     let name = vm.name();
     let mut early = 0;
-    progress(&waiting(name));
+    progress(&waiting(vm));
     loop {
         let end = match boots.end(vm) {
             Ok(end) => end,
@@ -301,13 +320,21 @@ pub fn wait_on(
     }
 }
 
-/// The one line said while a first boot of the VM `name` runs: what it does, and that
-/// `reims-ctl start` finishes the VM where the wait ends first.
-fn waiting(name: &str) -> String {
+/// The one line said while `vm`'s first boot runs: what it does, that it is to be left alone until
+/// macOS's setup appears, with what one that is cut off costs, which is a new restore where the file
+/// system kept no clone of the restored disk; and that `reims-ctl start` finishes the VM where the
+/// wait ends first.
+fn waiting(vm: &Vm) -> String {
+    let name = vm.name();
+    let cut = match vm.dir.join(EACS_DISK).is_file() {
+        true => "it starts over if it is cut off",
+        false => "if it is cut off, macOS may have to be installed again",
+    };
     format!(
         "its first boot runs: macOS makes its Data volume and then resets the VM on its own, \
          after which this command finishes the VM and starts it again; where TCG emulates the \
-         VM's CPU, that boot takes far longer. If this command ends first, reims-ctl start {name} \
+         VM's CPU, that boot takes far longer. Leave the VM running, and its window open, until \
+         macOS's setup appears: {cut}. If this command ends first, reims-ctl start {name} \
          finishes the VM"
     )
 }
@@ -391,7 +418,10 @@ impl Boots for Qemu<'_> {
 fn end_or_crash(qmp: &mut qmp::Qmp, every: Duration) -> Result<Option<String>> {
     let mut console = Console::default();
     loop {
-        std::thread::sleep(every);
+        qmp.listen(every)?;
+        if let Some(reason) = qmp.shut_down() {
+            return Ok(Some(reason));
+        }
         let read = read_console(qmp);
         if let Some(reason) = qmp.shut_down() {
             return Ok(Some(reason));
@@ -560,14 +590,14 @@ mod tests {
         assert_eq!(
             said,
             [
-                waiting("t"),
+                waiting(&vm()),
                 ended_with("guest-reset"),
                 again.into(),
                 started_again("t", 100),
                 ended_with("guest-panic")
             ]
         );
-        for said in [waiting("t"), started_again("t", 100)] {
+        for said in [waiting(&vm()), started_again("t", 100)] {
             assert!(
                 said.ends_with("reims-ctl start t finishes the VM"),
                 "{said}"
@@ -604,7 +634,7 @@ mod tests {
             assert_eq!(
                 said,
                 [
-                    waiting("t"),
+                    waiting(&vm()),
                     format!(
                         "its first boot ended before it finished ({why}): reims-ctl start t \
                          finishes it"
@@ -626,6 +656,25 @@ mod tests {
             "{e}"
         );
         assert!(e.ends_with("reims-ctl start t finishes the VM"), "{e}");
+    }
+
+    /// Before a first boot runs its course the user reads to leave it alone until macOS's setup
+    /// appears, and what cutting it off costs: only where the restore kept a clone of its disk does
+    /// it start over.
+    #[test]
+    fn a_first_boot_says_to_leave_its_window_open() {
+        let dir = crate::testenv::SocketDir::new("leave-open");
+        let vm = Vm {
+            dir: dir.0.clone(),
+            ..vm()
+        };
+        let leave = "Leave the VM running, and its window open, until macOS's setup appears: ";
+        let installed =
+            format!("{leave}if it is cut off, macOS may have to be installed again. If");
+        assert!(waiting(&vm).contains(&installed), "{}", waiting(&vm));
+        std::fs::write(vm.dir.join(EACS_DISK), "").unwrap();
+        let over = format!("{leave}it starts over if it is cut off. If");
+        assert!(waiting(&vm).contains(&over), "{}", waiting(&vm));
     }
 
     /// A first boot whose eraser crashed is started again, said and counted as one whose EACS
@@ -664,7 +713,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                waiting("t"),
+                waiting(&vm),
                 again(2),
                 started_again("t", 100),
                 again(3),
@@ -806,6 +855,38 @@ mod tests {
         let end = end.recv_timeout(Duration::from_secs(60));
         assert_eq!(end, Ok(Some(CRASHED.into())));
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// The wait on an emulated first boot hears QEMU's reason the moment QEMU gives it, not at its
+    /// next look at the console: QEMU ends soon after, and on Windows the reason is lost with a
+    /// connection that nobody read.
+    #[test]
+    fn the_wait_on_an_emulated_first_boot_hears_qemus_reason_between_two_looks() {
+        use std::io::{BufRead, BufReader, Write};
+        const EVERY: Duration = Duration::from_secs(40);
+        let dir = crate::testenv::SocketDir::new("reason-between");
+        let sock = dir.0.join("qmp.sock");
+        let listener = crate::os::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let mut conn = listener.incoming().next().unwrap().unwrap();
+            conn.write_all(b"{\"QMP\": {}}\n").unwrap();
+            let mut asked = String::new();
+            let mut lines = BufReader::new(conn.try_clone().unwrap());
+            lines.read_line(&mut asked).unwrap();
+            let asked: serde_json::Value = serde_json::from_str(&asked).unwrap();
+            let answer = json!({ "return": {}, "id": asked["id"] });
+            conn.write_all(format!("{answer}\n").as_bytes()).unwrap();
+            // The client waits now; then QEMU resets and is gone a second later.
+            std::thread::sleep(Duration::from_millis(200));
+            let reset = b"{\"event\": \"SHUTDOWN\", \"data\": {\"reason\": \"guest-reset\"}}\n";
+            conn.write_all(reset).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let mut q = qmp::Qmp::connect(&sock, Duration::from_secs(5)).unwrap();
+        let since = Instant::now();
+        let end = end_or_crash(&mut q, EVERY).unwrap();
+        assert_eq!(end.as_deref(), Some("guest-reset"));
+        assert!(since.elapsed() < EVERY, "it came at the next look");
     }
 
     /// Boots that reset before EACS began are started again up to [`EARLY_MAX`] in a row, each

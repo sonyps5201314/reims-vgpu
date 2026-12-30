@@ -3,6 +3,7 @@
  */
 
 #import "RgfxBuffer.h"
+#import "RgfxHeap.h"
 #import "RgfxInterop.h"
 #import "RgfxMetalError.h"
 #import "RgfxMetalPrivate.h"
@@ -179,6 +180,10 @@ constexpr uint64_t kRgfxAllocationGranule = 16384;
 /// newBufferWithLength:'s and newBufferWithBytes:'s of every storage mode: its resourceSize (SPI),
 /// 131072 on the M3 Max under macOS 27.0.1 (`oracle_pastlen Apple limits`).
 constexpr uint64_t kRgfxApplePool = 131072;
+
+// minimumLinearTextureAlignmentForPixelFormat: on an Apple GPU, for every format it answers: 16
+// bytes, on the M3 Max (docs/graphics-kext/dgpu-oracle.md, Q34).
+constexpr NSUInteger kRgfxAppleLinearAlignment = 16;
 
 /// Whether a texture over a buffer of `length` bytes, from `offset` with rows `bytesPerRow` apart,
 /// of `height` rows of `rowBytes` bytes of texels in each of `slices` slices (a 2D array's,
@@ -873,6 +878,9 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 
 - (void)dealloc
 {
+	// No move of its heap makes it again from here.
+	if (_rgfxHome != nullptr)
+		[static_cast<RgfxHeap *>(self.heap) rgfxForgetBuffer:_objId];
 	// The copy goes before what it lies over.
 	_drawCopy = nil;
 	if (_drawCopyBytes != 0)
@@ -903,6 +911,7 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 - (void *)contents
 {
 	RgfxAskedOf(self);
+	RgfxSettleHeap(self);
 	return _contents;
 }
 
@@ -918,6 +927,7 @@ RGFX_ANSWERS(NSUInteger, allocatedSize, _allocatedSize != 0 ? _allocatedSize : _
 {
 	RgfxEndDrawCopies(self); // a shader may write through it
 	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
+	RgfxSettleHeap(self);
 	uint64_t at = __atomic_load_n(&_gpuAddress, __ATOMIC_RELAXED);
 	// Where the host placed it, asked of the host at the first read, which answers once the
 	// buffer lies there; a read on another thread meanwhile asks too, and is answered the same.
@@ -1011,6 +1021,7 @@ RGFX_RESOURCE_SPI
 - (void *)virtualAddress
 {
 	RgfxAskedOf(self);
+	RgfxSettleHeap(self);
 	if (_contents == nullptr && self.heap != nil) {
 		return reinterpret_cast<void *>(static_cast<uintptr_t>(self.rgfxHeapPlacement));
 	}
@@ -1122,14 +1133,22 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
 }
 
 // Whether a texture of `descriptor` over the buffer from `offset`, rows `bytesPerRow` apart, lies
-// at the device's linear texture alignment for its format
-// (minimumLinearTextureAlignmentForPixelFormat:): Metal's rule for both forms of a 2D texture over
-// a buffer of either storage, the public one and the linear SPI. Off it the AMD 5300M answers nil and the Intel 630 ends the process at
+// where the Mac the device stands for makes one: at the device's linear texture alignment for its
+// format (minimumLinearTextureAlignmentForPixelFormat:): Metal's rule for both forms of a 2D texture
+// over a buffer of either storage, the public one and the linear SPI. Off it the AMD 5300M answers nil and the Intel 630 ends the process at
 // its validation's failed assertion (measured under macOS 26.7.1: `oracle_storage AMD linalign`, a
 // 468 x 36 BGRA8 texture at offsets 0, 0x40 and 0x100 and pitches 1872, 1920 and 2048, made at
 // offsets 0 and 0x100 with the pitch 2048 alone); the bundle answers nil, as the AMD, logged at
 // debug. A texture buffer takes an alignment of its own, and a device that answers none (a unit
 // test's nil device) asks none.
+//
+// Under an Apple GPU's rules (rgfxAppleGPU) 16 bytes are enough, whatever the device answers. The
+// answer is the host GPU's (128 bytes on NVIDIA's driver, 256 on RADV), and a texture laid out by
+// it is one the host reads in place. But an Apple silicon Mac answers 16, and an app made for one
+// may lay its rows at that without asking. The host makes such a texture too: off its GPU's own
+// pitch its runtime copies the buffer's bytes into an image before a use and a write's back after
+// it, each copy counted (rt-over-copies-pitch). Off 16 bytes it is nil, where Metal on an Apple
+// GPU ends the process at such rows of a surface (metal2vulkan's overlapping_plane_row_reads).
 - (BOOL)rgfxAtLinearAlignment:(MTLTextureDescriptor *)descriptor
                        offset:(NSUInteger)offset
                   bytesPerRow:(NSUInteger)bytesPerRow
@@ -1137,16 +1156,18 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
 	if (descriptor == nil || descriptor.textureType == MTLTextureTypeTextureBuffer)
 		return YES;
 	id<MTLDevice> device = self.device;
-	const NSUInteger alignment =
+	NSUInteger alignment =
 	    [device respondsToSelector:@selector(rgfxLinearTextureAlignmentForPixelFormat:)]
 	        ? [(id<RgfxLinearAlignmentSource>)device
 	              rgfxLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat]
 	        : [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
+	if (rgfxAppleGPU(device))
+		alignment = std::min(alignment, kRgfxAppleLinearAlignment);
 	if (alignment <= 1 || (offset % alignment == 0 && bytesPerRow % alignment == 0))
 		return YES;
 	os_log_debug(rgfxLog(),
 	             "RGFX: a texture over buffer 0x%llx at offset %lu, %lu bytes a row (format %lu): "
-	             "not at the device's linear texture alignment, %lu: answered nil",
+	             "not at the linear texture alignment, %lu: answered nil",
 	             (unsigned long long)[self rgfxObjId], (unsigned long)offset,
 	             (unsigned long)bytesPerRow, (unsigned long)descriptor.pixelFormat,
 	             (unsigned long)alignment);
@@ -1171,8 +1192,8 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
 // 4064 of a 4096-byte buffer; dgpu-oracle.md Q11), and so does the host's platform, its texels
 // past the buffer's bytes in a tail of the texture's own. A block-compressed format answers nil
 // (below). A texture buffer or 2D texture past an Apple GPU's allocation of the buffer is nil, as
-// the M3's and the host's (rgfxPastAllocation:). One off the device's linear texture alignment is
-// nil (rgfxAtLinearAlignment:).
+// the M3's and the host's (rgfxPastAllocation:). One off the linear texture alignment is nil
+// (rgfxAtLinearAlignment:).
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                     offset:(NSUInteger)offset
                                bytesPerRow:(NSUInteger)bytesPerRow
@@ -1378,7 +1399,7 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
 // bundle (rgfxEndAtLinearLevels), and at rows of fewer bytes than its texels' (rgfxEndAtShortRows).
 // One whose texels run past the buffer's
 // bytes is made, as by the public form, and one whose texels end past an Apple GPU's allocation of
-// the buffer is nil (rgfxPastAllocation:); one off the device's linear texture alignment is nil
+// the buffer is nil (rgfxPastAllocation:); one off the linear texture alignment is nil
 // (rgfxAtLinearAlignment:).
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                           offset:(NSUInteger)offset
@@ -1631,8 +1652,10 @@ void *RgfxBufferContents(__unsafe_unretained id<MTLBuffer> buffer)
 {
 	if (buffer == nil)
 		return nullptr;
-	if ([buffer isKindOfClass:[RgfxBuffer class]])
+	if ([buffer isKindOfClass:[RgfxBuffer class]]) {
+		RgfxSettleHeap(buffer);
 		return ((RgfxBuffer *)buffer)->_contents;
+	}
 	NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> held = buffer;
 	return [held contents];
 }

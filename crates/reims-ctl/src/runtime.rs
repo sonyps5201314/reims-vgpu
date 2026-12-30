@@ -735,9 +735,14 @@ pub fn reset_waiting(vm: &Vm) -> Option<String> {
     ))
 }
 
+/// How the last run of the stopped `vm` ended ([`ended`]).
+pub fn last_end(vm: &Vm) -> Option<Stopped> {
+    ended(vm, &run_log(&vm.qemu_log()))
+}
+
 /// Why the stopped `vm` stopped ([`ended`]).
 pub fn stopped_why(vm: &Vm) -> Option<String> {
-    ended(vm, &run_log(&vm.qemu_log())).map(|s| s.why)
+    last_end(vm).map(|s| s.why)
 }
 
 /// What the lists say of the first boot of the stopped `vm`, which is left
@@ -784,7 +789,7 @@ pub enum End {
     Fault,
     /// QEMU ended with no word of it in its log, as it does when it is killed or crashes.
     Untold,
-    /// The host ran out of memory, and the system killed QEMU for it ([`ended`]).
+    /// The host ran short of memory, and the system killed QEMU for it ([`ended`]).
     OutOfMemory,
 }
 
@@ -792,6 +797,13 @@ impl Stopped {
     /// Whether QEMU exited by itself ([`End::Exited`]).
     pub fn exited(&self) -> bool {
         self.end == End::Exited
+    }
+
+    /// What the list of VMs says below its table of the VM `name` that the system ended as memory ran
+    /// short, which nobody asked for and QEMU's log doesn't tell; None for every other end.
+    pub fn listed(&self, name: &str) -> Option<String> {
+        let next = self.next(name).filter(|_| self.end == End::OutOfMemory)?;
+        Some(format!("{name} is stopped: {}. {next}", self.why))
     }
 
     /// What to do next with the VM `name`; None where its end was asked for.
@@ -810,7 +822,8 @@ impl Stopped {
 /// How `vm`'s last run ended: as its QEMU log `log` tells ([`stopped`]), and where that knows no
 /// cause, as the user's journal does of the VM's scope. Under memory pressure the kernel's OOM
 /// killer, or systemd-oomd, kills QEMU with nothing in its log, and the user's systemd manager
-/// writes which into its journal.
+/// writes which into its journal. That is the one place that tells it: the scope is gone from
+/// systemd by then, and its result with it (measured on a VM that systemd-oomd ended).
 pub fn ended(vm: &Vm, log: &str) -> Option<Stopped> {
     ended_by(log, &|| scope_journal(vm))
 }
@@ -820,7 +833,7 @@ fn ended_by(log: &str, journal: &dyn Fn() -> Option<String>) -> Option<Stopped> 
     let run = stopped(log)?;
     if run.end == End::Untold && journal().is_some_and(|j| killed_for_memory(&j)) {
         return Some(Stopped {
-            why: "this computer ran out of memory, and the system ended the VM".into(),
+            why: "this computer ran short of memory, and the system ended the VM".into(),
             end: End::OutOfMemory,
         });
     }
@@ -1038,7 +1051,7 @@ fn preflight_on(
     {
         bail!("{problem}");
     }
-    Ok(())
+    crate::engine::check_memory(vm, host)
 }
 
 /// The oldest Linux that runs a VM on reims-vgpu's GPU, under any accelerator; QEMU's device
@@ -1206,36 +1219,39 @@ pub fn min_ttl_fix(off: bool) -> String {
 }
 
 /// The `vm.max_map_count` at which an NVIDIA GPU takes all of a `guest` of `memory_mib` without
-/// copies, and the value to suggest raising it to; scripts/install-ctl.sh keeps the same rule for
-/// an x86-64 guest.
+/// copies on a host of pages of `host_page` bytes, and the value to suggest raising it to;
+/// scripts/install-ctl.sh's `map_count_note` keeps the same rule for a new VM.
 /// docs/qemu.md, "Linux hosts: vm.max_map_count": a view of a guest's memory mapped from its files
-/// takes a mapping per page of the guest's at most ([`mappings_a_mib`]), which a GPU that pins a
+/// takes a mapping per page at most ([`mappings_a_mib`]), which a GPU that pins a
 /// pointer's pages (NVIDIA's) needs; past the library's budget, the limit less 16,384 kept for the
 /// rest of the process and 8,192 more, its buffers are copied instead, which works and is slower.
 /// Other GPUs take the views through udmabuf, a mapping per 4 MiB, so the limit is only a speed-up,
 /// and only there.
-pub fn max_map_count(memory_mib: u64, guest: Profile) -> (u64, u64) {
-    let want = memory_mib * mappings_a_mib(guest) + 16_384 + 8_192;
+pub fn max_map_count(memory_mib: u64, guest: Profile, host_page: u64) -> (u64, u64) {
+    let want = memory_mib * mappings_a_mib(guest, host_page) + 16_384 + 8_192;
     (want, want.next_power_of_two().max(1 << 20))
 }
 
-/// The most mappings a view of a MiB of a `guest`'s memory takes, one a page: an x86-64 macOS's
-/// pages are 4 KiB, an arm64 macOS's 16 KiB.
-fn mappings_a_mib(guest: Profile) -> u64 {
-    match guest {
-        Profile::Q35X86_64 => 256,
-        Profile::VmappleArm64 => 64,
-    }
+/// The most mappings a view of a MiB of a `guest`'s memory takes on a host of pages of `host_page`
+/// bytes, one for each page of the larger of the two: an x86-64 macOS's pages are 4 KiB, an arm64
+/// macOS's 16 KiB, and an arm64 Linux host's 4, 16 (Asahi's) or 64 KiB.
+fn mappings_a_mib(guest: Profile, host_page: u64) -> u64 {
+    let page = match guest {
+        Profile::Q35X86_64 => 4 << 10,
+        Profile::VmappleArm64 => 16 << 10,
+    };
+    (1 << 20) / host_page.max(page)
 }
 
 /// The guest of `vms`, each its RAM in MiB and its kind, that asks the highest `vm.max_map_count`
 /// ([`max_map_count`]); `new`, a new VM's, where there are none.
-pub fn most_mapped(
+fn most_mapped(
     vms: impl IntoIterator<Item = (u64, Profile)>,
     new: (u64, Profile),
+    host_page: u64,
 ) -> (u64, Profile) {
     (vms.into_iter())
-        .max_by_key(|&(memory_mib, guest)| max_map_count(memory_mib, guest))
+        .max_by_key(|&(memory_mib, guest)| max_map_count(memory_mib, guest, host_page))
         .unwrap_or(new)
 }
 
@@ -1246,7 +1262,7 @@ const DEVICE_GROUPS: [&str; 3] = ["kvm", "render", "video"];
 
 /// What keeps the library from opening `/dev/udmabuf`, which every Linux host needs: the guest's
 /// memory reaches the GPU through it, and without it the library's views of that memory take a
-/// kernel mapping per 4 KiB page, past `vm.max_map_count` at 3840 x 2160 even at the guest's
+/// kernel mapping per page of it, past `vm.max_map_count` at 3840 x 2160 even at the guest's
 /// desktop (docs/qemu.md, "Linux hosts: vm.max_map_count"). None where it opens.
 pub fn udmabuf_problem() -> Option<String> {
     const NODE: &str = "/dev/udmabuf";
@@ -1397,18 +1413,35 @@ pub fn host_has_nvidia() -> bool {
 /// `/dev/udmabuf` opens (else [`udmabuf_problem`] says what to do) and the limit falls short of
 /// [`max_map_count`] for a `guest` of `memory_mib`, how much of it stays uncopied and the value
 /// that keeps all of it so. A speed-up only: the guest works either way.
-pub fn map_count_note(n: u64, memory_mib: u64, guest: Profile) -> Option<String> {
-    let (want, raise) = max_map_count(memory_mib, guest);
+pub fn map_count_note(n: u64, memory_mib: u64, guest: Profile, host_page: u64) -> Option<String> {
+    let (want, raise) = max_map_count(memory_mib, guest, host_page);
     if n >= want {
         return None;
     }
-    let uncopied = n.saturating_sub(16_384 + 8_192) / mappings_a_mib(guest);
+    let uncopied = n.saturating_sub(16_384 + 8_192) / mappings_a_mib(guest, host_page);
     Some(format!(
         "on an NVIDIA GPU, past about {uncopied} MB of a {} GB guest's memory the GPU gets \
          copies of it, which is slower; sudo sysctl -w vm.max_map_count={raise}, and a file in \
          /etc/sysctl.d to keep it, avoids them",
         memory_mib / 1024
     ))
+}
+
+/// `reims-ctl doctor`'s line on the host's `vm.max_map_count` of `n`, for the VM of `vms` that needs
+/// the most, or a `new` one ([`most_mapped`]): with [`map_count_note`] where `copies`, on a host
+/// whose GPU is NVIDIA's and whose `/dev/udmabuf` opens.
+pub fn map_count_line(
+    n: u64,
+    vms: impl IntoIterator<Item = (u64, Profile)>,
+    new: (u64, Profile),
+    host_page: u64,
+    copies: bool,
+) -> String {
+    let (memory_mib, guest) = most_mapped(vms, new, host_page);
+    match map_count_note(n, memory_mib, guest, host_page).filter(|_| copies) {
+        Some(note) => format!("{n}: {note}"),
+        None => n.to_string(),
+    }
 }
 
 /// How macOS gets into an x86-64 VM that has an installer (`install_guide`).
@@ -1584,6 +1617,7 @@ fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
     let mut w = Vec::new();
     w.extend(aes_note(vm, aes));
     w.extend(crate::engine::note(vm, host));
+    w.extend(counter_warning(vm));
     let engine = crate::engine::installed_for(vm, host).name;
     if crate::qemu::has_sound(vm, host, engine.as_deref())
         && let Ok(qemu) = crate::install::qemu_binary(vm.config.profile)
@@ -1863,6 +1897,35 @@ pub fn picked_gpu(vm: &Vm) -> Option<(String, bool)> {
     Some((gpu, pid(vm).is_some()))
 }
 
+/// What to tell of an arm64 VM whose counter is faster than a Mac's, and whose macOS Ambrosia could
+/// not have count at 24 MHz at its last boot (docs/qemu.md, "arm64 guests: the clock"): a macOS
+/// newer than Ambrosia knows, whose kernel is built another way, which then starts with the counter
+/// as it is.
+pub fn counter_warning(vm: &Vm) -> Option<String> {
+    if vm.config.profile != Profile::VmappleArm64 {
+        return None;
+    }
+    let log = crate::logs::read_tail(&vm.serial_log(), 1 << 20).ok()?;
+    let mhz = unscaled_counter(&String::from_utf8_lossy(&log))? / 1_000_000;
+    Some(format!(
+        "macOS can be slow in {}, and its apps can't play sound: this computer's processor counts \
+         time at {mhz} MHz, and this version of reims-vgpu can't have this version of macOS count \
+         at the 24 MHz of a Mac. A newer reims-vgpu may be able to.",
+        vm.name()
+    ))
+}
+
+/// The rate in Hz of the counter that Ambrosia's last word on it in `log`, a VM's serial log, says
+/// the kernel can't be made to scale.
+fn unscaled_counter(log: &str) -> Option<u64> {
+    let said = log
+        .lines()
+        .filter_map(|l| l.split_once("ambrosia: the counter runs at ").map(|x| x.1))
+        .next_back()?;
+    let hz = said.split(' ').next()?.parse().ok()?;
+    said.contains("can't be made to count").then_some(hz)
+}
+
 /// What to tell of the VM `name` that is drawn on the CPU, by `cpu` ([`on_cpu`]).
 pub fn on_cpu_warning(name: &str, cpu: &str) -> String {
     format!(
@@ -2006,6 +2069,14 @@ fn default_audio_backend(vm: &Vm, backends: &[String]) -> String {
     } else {
         "none".into()
     }
+}
+
+/// Where a stream is pinned, list the devices of the backend the VM will actually use.
+/// Asking the host for a default again could find a different sound server.
+fn backend_for_pins<'a>(audio: &'a crate::vm::Audio, default: &'a str) -> Option<&'a str> {
+    let pinned = audio.input.pinned().is_some() || audio.output.pinned().is_some();
+    let backend = audio.backend.as_deref().unwrap_or(default);
+    (audio.enabled && pinned && qemu::backend_pins(backend)).then_some(backend)
 }
 
 /// Refuses the audio backend `vm` names where its QEMU, which has `backends`, has none of that name;
@@ -2158,31 +2229,16 @@ fn context_of(
     };
     let (smbios_error_correction, smbios_memory_slots) = smbios_of_the_model(vm, &qemu);
     let (engine, engine_store, tablet_holds) = engine.join().unwrap_or_default();
+    let audio_backend = default_audio_backend(vm, backends);
     Ctx {
         host,
         host_cpus: crate::create::host_cpus(),
         host_cores: crate::create::host_cores(),
-        audio_backend: default_audio_backend(vm, backends),
         sound: crate::os::sound_devices(),
-        // The host's pinnable devices on the backend this VM's streams will use, so a start sees a
-        // pinned microphone or speaker that the host no longer has. Listed only where a stream is
-        // actually pinned, so a start with audio on but nothing pinned never waits on the host's
-        // sound tools.
-        pinnable: {
-            let pinned = vm.config.audio.input.pinned().is_some()
-                || vm.config.audio.output.pinned().is_some();
-            let backend = vm
-                .config
-                .audio
-                .backend
-                .clone()
-                .unwrap_or_else(|| default_audio_backend(vm, backends));
-            if pinned && vm.config.audio.enabled && crate::qemu::backend_pins(&backend) {
-                crate::os::pinnable_devices(&backend)
-            } else {
-                crate::os::PinnableDevices::default()
-            }
-        },
+        pinnable: backend_for_pins(&vm.config.audio, &audio_backend)
+            .map(crate::os::pinnable_devices)
+            .unwrap_or_default(),
+        audio_backend,
         nested_vmx: crate::host::kvm_nested_vmx(),
         whpx_nested_virt_off: whpx_nested_virt_off(vm, host, &qemu),
         model_without_avx2: crate::host::host_model_without_avx2(),
@@ -2204,6 +2260,10 @@ fn context_of(
         arm64: (vm.config.profile == Profile::VmappleArm64).then(|| qemu::Arm64Boot {
             ambrosia: crate::ambrosia::path(),
             bundle,
+            fast_counter: crate::host::fast_counter(
+                vm.config.profile.accel(host),
+                crate::host::counter_hz(),
+            ),
         }),
         disk_qcow2_version: crate::vm::qcow2_version(&vm.disk()),
         disk_counts_lazily: crate::snapshot::counts_lazily(&vm.disk()),
@@ -3117,11 +3177,26 @@ const OOM_PREFERENCE_FROM: u32 = 248;
 /// itself into the new unit and then executes QEMU in its own process, with the environment it
 /// was given, so QEMU keeps its pid, its environment and its detachment. The scope asks the
 /// CPU weight [`SCOPE_CPU_WEIGHT`], and that systemd-oomd choose it last (`ManagedOOMPreference=`,
-/// from [`OOM_PREFERENCE_FROM`]): Ubuntu's and Fedora's desktops have it end a whole cgroup of the
-/// user's when memory gets short, and the one that holds a guest's RAM is the likely one, with
-/// what is unsaved in it. And it has systemd wait for QEMU's end as long as a stop does
+/// from [`OOM_PREFERENCE_FROM`]), as some distributions have it end a whole cgroup of the user's
+/// when memory gets short, and the one that holds a guest's RAM is the likely one, with what is
+/// unsaved in it. And it has systemd wait for QEMU's end as long as a stop does
 /// ([`crate::os::QUIT_WAIT`]) before it kills it, whatever the host's default is
 /// (shutdown_lock.rs's module doc): QEMU writes the guest's disk out as it ends.
+///
+/// systemd-oomd does not always heed that preference (read in its source,
+/// `oomd_fetch_cgroup_oom_preference`, and systemd.resource-control(5)):
+/// - It does as it relieves memory pressure, from systemd 252 on, where the cgroup it watches is the
+///   user's too: `user@.service`, as Ubuntu and Debian have it watch, and a slice of the user's own
+///   manager, as Fedora and CachyOS do. With `avoid` it then ends the VM only where nothing else
+///   there can be ended.
+/// - It does not where it watches a cgroup of root's, such as `user-1000.slice` or `user.slice`, nor
+///   as it relieves swap, nor before systemd 252. On a host that watched `user-1000.slice`, a VM was
+///   the first it ended (measured).
+///
+/// Nothing else that a user's own scope may ask changes that: a watch of root's cgroup is root's to
+/// change, and so is the protection of memory from reclaim there (`MemoryLow=`, `MemoryMin=`), as a
+/// scope's holds only as far as the cgroups above it grant it. The user is told of such an end
+/// ([`ended`]).
 ///
 /// QEMU's program and arguments reach it as written, a path holding `$` among them, as a VM's
 /// directory may: a `systemd-run` of systemd `systemd_run` that takes `--expand-environment=`
@@ -3679,7 +3754,7 @@ fn run_qemu(
     let short = commits
         .zip(crate::os::memory_room_mib())
         .and_then(|(takes, room)| commit_note(vm.name(), takes, room, saved))
-        .or_else(|| short_host_note(vm.name(), ram, beside, free?, saved))
+        .or_else(|| short_host_of(vm, host, beside, free?, saved, &crate::gpu::list))
         .or_else(|| {
             // A suspended VM's RAM can't change, and its start before the suspend said so.
             let note = crate::create::memory_note(ram, vm.config.profile).filter(|_| !saved)?;
@@ -3729,6 +3804,7 @@ fn run_qemu(
         writeln!(log, "----")?;
 
         let run = launched(inv.clone(), vm.name(), &launch, manager.systemd_run);
+        run.no_nul()?;
         let mut cmd = run.command();
         cmd.current_dir(&vm.dir);
         crate::suspend::note_program(&mut cmd, &inv.program);
@@ -4807,33 +4883,62 @@ fn gib(mib: u64) -> String {
 }
 
 /// The memory a start leaves the host's other programs below which it says so
-/// ([`short_host_note`]), in MiB. A GPU that shares the CPU's memory takes what it holds for the
-/// guest out of it too, about 1 GiB in use on a Radeon 780M (measured).
+/// ([`short_host_note`]), in MiB.
 const HOST_KEEPS_MIB: u64 = 2048;
 
-/// What a start says where the VM's RAM, `memory_mib`, and the `beside_mib` that what runs it takes
-/// beside that, at most ([`crate::engine::beside_ram_mib`]), leave the host less than
-/// [`HOST_KEEPS_MIB`] of the memory it can give now, `free_mib` ([`crate::os::memory_free_mib`]),
-/// and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
+/// The host's RAM a VM's graphics took beyond the VM's own on a GPU that shares the CPU's memory,
+/// at most, in MiB (measured, docs/known-issues.md, "QEMU uses more memory than you gave the VM").
+const GRAPHICS_MIB: u64 = 2560;
+
+/// [`short_host_note`] of `vm` as it starts on `host`, with [`GRAPHICS_MIB`] for its graphics where
+/// its GPU shares the CPU's memory ([`crate::gpu::shares_ram`]). The host's GPUs, `gpus`, are asked
+/// only where that can matter, as each driver starts for it.
+fn short_host_of(
+    vm: &Vm,
+    host: Host,
+    beside_mib: u64,
+    free_mib: u64,
+    saved: bool,
+    gpus: &dyn Fn() -> Vec<crate::gpu::GpuInfo>,
+) -> Option<String> {
+    let ram = vm.config.memory_mib;
+    let note = |graphics| short_host_note(vm.name(), ram, beside_mib, graphics, free_mib, saved);
+    let shared = note(GRAPHICS_MIB)?;
+    if crate::gpu::shares_ram(vm, host, gpus) {
+        Some(shared)
+    } else {
+        note(0)
+    }
+}
+
+/// What a start says where the VM's RAM, `memory_mib`, the `beside_mib` that what runs it takes
+/// beside that, at most ([`crate::engine::beside_ram_mib`]), and the `graphics_mib` its graphics may
+/// take of the host's RAM leave the host less than [`HOST_KEEPS_MIB`] of the memory it can give now,
+/// `free_mib` ([`crate::os::memory_free_mib`]), and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
 /// it. `reims-ctl set`, which gives a VM less, refuses a suspended one (`saved`). None where the
 /// host keeps enough.
 pub fn short_host_note(
     name: &str,
     memory_mib: u64,
     beside_mib: u64,
+    graphics_mib: u64,
     free_mib: u64,
     saved: bool,
 ) -> Option<String> {
-    let left = free_mib.saturating_sub(memory_mib + beside_mib);
+    let more_mib = beside_mib + graphics_mib;
+    let left = free_mib.saturating_sub(memory_mib + more_mib);
     if left >= HOST_KEEPS_MIB {
         return None;
     }
-    let ram = match beside_mib {
-        0 => format!("{} of RAM", gib(memory_mib)),
-        _ => format!(
-            "{} of RAM and up to {} more as it runs",
-            gib(memory_mib),
-            gib(beside_mib)
+    let ram = format!("{} of RAM", gib(memory_mib));
+    let more = gib(more_mib);
+    let ram = match (beside_mib, graphics_mib) {
+        (0, 0) => ram,
+        (_, 0) => format!("{ram} and up to {more} more as it runs"),
+        (0, _) => format!("{ram} and up to {more} more for its graphics"),
+        (_, g) => format!(
+            "{ram} and up to {more} more as it runs, {} of that for its graphics",
+            gib(g)
         ),
     };
     let short = match left {
@@ -6577,11 +6682,11 @@ mod tests {
     #[test]
     fn the_suggested_max_map_count_covers_a_guest_in_4k_pages() {
         let x86 = Profile::Q35X86_64;
-        assert_eq!(max_map_count(16 * 1024, x86), (4_218_880, 8_388_608));
-        assert_eq!(max_map_count(4096, x86), (1_073_152, 2_097_152));
-        assert_eq!(max_map_count(2048, x86), (548_864, 1_048_576));
-        assert!(map_count_note(8_388_608, 16 * 1024, x86).is_none());
-        let note = map_count_note(65_530, 16 * 1024, x86).unwrap();
+        assert_eq!(max_map_count(16 * 1024, x86, 4096), (4_218_880, 8_388_608));
+        assert_eq!(max_map_count(4096, x86, 4096), (1_073_152, 2_097_152));
+        assert_eq!(max_map_count(2048, x86, 4096), (548_864, 1_048_576));
+        assert!(map_count_note(8_388_608, 16 * 1024, x86, 4096).is_none());
+        let note = map_count_note(65_530, 16 * 1024, x86, 4096).unwrap();
         assert!(
             note.contains("past about 159 MB of a 16 GB guest's memory"),
             "{note}"
@@ -6590,14 +6695,23 @@ mod tests {
     }
 
     /// An arm64 guest's pages are 16 KiB, so it takes a quarter of the mappings an x86-64 guest of
-    /// as much RAM does, and the note names no higher limit than that
+    /// as much RAM does, on a host of 4 KiB pages as on one of 16, and the note names no higher
+    /// limit than that. A host of 64 KiB pages maps nothing smaller, so there it takes a quarter
+    /// of those again
     #[test]
     fn the_suggested_max_map_count_covers_an_arm64_guest_in_16k_pages() {
         let arm64 = Profile::VmappleArm64;
-        assert_eq!(max_map_count(16 * 1024, arm64), (1_073_152, 2_097_152));
-        assert_eq!(max_map_count(8 * 1024, arm64), (548_864, 1_048_576));
-        assert!(map_count_note(1_048_576, 8 * 1024, arm64).is_none());
-        let note = map_count_note(1_048_576, 16 * 1024, arm64).unwrap();
+        for host_page in [4096, 16_384] {
+            let count = |memory_mib| max_map_count(memory_mib, arm64, host_page);
+            assert_eq!(count(16 * 1024), (1_073_152, 2_097_152));
+            assert_eq!(count(8 * 1024), (548_864, 1_048_576));
+        }
+        assert_eq!(
+            max_map_count(16 * 1024, arm64, 65_536),
+            (286_720, 1_048_576)
+        );
+        assert!(map_count_note(1_048_576, 8 * 1024, arm64, 16_384).is_none());
+        let note = map_count_note(1_048_576, 16 * 1024, arm64, 16_384).unwrap();
         assert!(
             note.contains("past about 16000 MB of a 16 GB guest's memory"),
             "{note}"
@@ -6612,9 +6726,22 @@ mod tests {
         let (x86, arm64) = (Profile::Q35X86_64, Profile::VmappleArm64);
         let new = (16 * 1024, x86);
         let vms = [(16 * 1024, arm64), (8 * 1024, x86), (4096, x86)];
-        assert_eq!(most_mapped(vms, new), (8 * 1024, x86));
-        assert_eq!(most_mapped([(8 * 1024, arm64)], new), (8 * 1024, arm64));
-        assert_eq!(most_mapped([], new), new);
+        assert_eq!(most_mapped(vms, new, 4096), (8 * 1024, x86));
+        let one = [(8 * 1024, arm64)];
+        assert_eq!(most_mapped(one, new, 4096), (8 * 1024, arm64));
+        assert_eq!(most_mapped([], new, 4096), new);
+    }
+
+    /// Doctor gives the limit on every host, and what raising it brings only where the GPU copies
+    #[test]
+    fn doctors_line_on_the_max_map_count_has_the_limit_and_the_note_where_it_helps() {
+        let new = (16 * 1024, Profile::VmappleArm64);
+        let line = |n, copies| map_count_line(n, [], new, 16_384, copies);
+        assert_eq!(line(65_530, false), "65530");
+        assert_eq!(line(2_097_152, true), "2097152");
+        let said = line(65_530, true);
+        assert!(said.starts_with("65530: on an NVIDIA GPU"), "{said}");
+        assert!(said.contains("vm.max_map_count=2097152"), "{said}");
     }
 
     /// A start QEMU ended on a host port it could not forward, where QEMU names only the rule,
@@ -6884,9 +7011,9 @@ mod tests {
     /// for a suspended VM, which the command refuses; one that leaves 2 GiB says nothing.
     #[test]
     fn a_start_that_leaves_the_host_short_of_memory_says_so() {
-        assert_eq!(short_host_note("mac", 8192, 0, 10240, false), None);
+        assert_eq!(short_host_note("mac", 8192, 0, 0, 10240, false), None);
         assert_eq!(
-            short_host_note("mac", 8192, 0, 9728, false).as_deref(),
+            short_host_note("mac", 8192, 0, 0, 9728, false).as_deref(),
             Some(
                 "mac takes 8 GB of RAM, which leaves this host 1.5 GB free, so the whole \
                  computer may become slow or stop responding: close programs, or give the VM less \
@@ -6894,7 +7021,7 @@ mod tests {
             )
         );
         for free in [8192, 3584] {
-            let note = short_host_note("mac", 8192, 0, free, false).unwrap();
+            let note = short_host_note("mac", 8192, 0, 0, free, false).unwrap();
             let has = format!(
                 "mac takes 8 GB of RAM, and this host has {} free",
                 gib(free)
@@ -6902,13 +7029,44 @@ mod tests {
             assert!(note.starts_with(&has), "{note}");
         }
         // What runs the VM takes its own beside the RAM.
-        assert_eq!(short_host_note("mac", 8192, 4096, 14336, false), None);
-        let note = short_host_note("mac", 8192, 4096, 13312, false).unwrap();
+        assert_eq!(short_host_note("mac", 8192, 4096, 0, 14336, false), None);
+        let note = short_host_note("mac", 8192, 4096, 0, 13312, false).unwrap();
         let has = "mac takes 8 GB of RAM and up to 4 GB more as it runs, which leaves this host 1 GB free";
         assert!(note.starts_with(has), "{note}");
-        let note = short_host_note("mac", 8192, 0, 9728, true).unwrap();
+        let note = short_host_note("mac", 8192, 0, 0, 9728, true).unwrap();
         let end = ": close programs, as its RAM can't change while it is suspended";
         assert!(note.ends_with(end), "{note}");
+    }
+
+    /// On a computer of 8 GB with 6 free, a VM of 4 whose GPU shares the CPU's memory is told of, with
+    /// what its graphics may take, and one on a card of its own isn't. Where the memory is enough
+    /// either way, the host's GPUs are not asked; where it is short either way, only a GPU that
+    /// shares it has the graphics counted.
+    #[test]
+    fn a_start_counts_the_graphics_of_a_gpu_that_shares_the_hosts_memory() {
+        let mut vm = qemu::tests::q35_vm();
+        vm.config.memory_mib = 4096;
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let said = |beside, free, kind: &str| {
+            let gpu = crate::gpu::tests::gpu("A GPU", (0x8086, 1), kind, "/icd/a.json");
+            short_host_of(&vm, linux, beside, free, false, &|| vec![gpu.clone()])
+        };
+        let note = said(0, 6144, "integrated").unwrap();
+        let has = " takes 4 GB of RAM and up to 2.5 GB more for its graphics, and this host has 6 GB \
+                   free, so the whole computer may become slow or stop responding";
+        assert!(note.contains(has), "{note}");
+        assert_eq!(said(0, 6144, "discrete"), None);
+        let note = said(0, 5120, "discrete").unwrap();
+        assert!(note.contains(" takes 4 GB of RAM, which leaves"), "{note}");
+        let note = said(1024, 8192, "integrated").unwrap();
+        let has = " 4 GB of RAM and up to 3.5 GB more as it runs, 2.5 GB of that for its graphics, \
+                   which leaves this host 0.5 GB free";
+        assert!(note.contains(has), "{note}");
+        let unasked = || panic!("the host's GPUs were asked");
+        assert_eq!(short_host_of(&vm, linux, 0, 8704, false, &unasked), None);
     }
 
     /// A start on Windows of a VM that may commit more than Windows has left says both, and what
@@ -7047,6 +7205,47 @@ mod tests {
         );
         let other = exited_message(vm, "qemu-system-x86_64: no disk", None, false);
         assert_eq!(other, "QEMU exited:\nqemu-system-x86_64: no disk");
+    }
+
+    /// Issue 426: on a host whose counter runs at 1 GHz, an arm64 VM is told of only where
+    /// Ambrosia's last boot couldn't have its kernel count at 24 MHz, in Ambrosia's own words.
+    #[test]
+    fn a_macos_that_cannot_count_at_24_mhz_is_told_of() {
+        let env = crate::testenv::Env::new("counter");
+        let mut vm = two_on_one_disk(&env).into_iter().next().unwrap();
+        vm.config.profile = Profile::VmappleArm64;
+        assert_eq!(counter_warning(&vm), None);
+        let scaled = "ambrosia: the counter runs at 1000000000 Hz: the kernel's 882 reads of it and \
+                      4 settings of its timer now count at 24 MHz\n";
+        let not = "ambrosia: the counter runs at 1000000000 Hz, and macOS expects 24 MHz: the kernel \
+                   can't be made to count so, as its code has spare room for 700 of 886 changes\n";
+        std::fs::create_dir_all(vm.logs_dir()).unwrap();
+        for (log, told) in [
+            (format!("ambrosia: Ambrosia 0.1.7\n{scaled}"), false),
+            (format!("ambrosia: Ambrosia 0.1.7\n{not}Darwin\n"), true),
+            // macOS was updated in the VM and restarted.
+            (format!("{scaled}{not}"), true),
+            (format!("{not}{scaled}"), false),
+        ] {
+            std::fs::write(vm.serial_log(), &log).unwrap();
+            let said = counter_warning(&vm);
+            assert_eq!(said.is_some(), told, "{log}");
+            assert!(said.is_none_or(|s| s.contains("at 1000 MHz")));
+        }
+        vm.config.profile = Profile::Q35X86_64;
+        std::fs::write(vm.serial_log(), not).unwrap();
+        assert_eq!(counter_warning(&vm), None);
+        use crate::host::fast_counter;
+        assert!(fast_counter("kvm", Some(1_000_000_000)));
+        for (accel, hz) in [
+            ("kvm", Some(crate::host::MACS_COUNTER_HZ)),
+            ("kvm", Some(19_200_000)),
+            ("kvm", None),
+            ("hvf", Some(1_000_000_000)),
+            ("tcg", Some(1_000_000_000)),
+        ] {
+            assert!(!fast_counter(accel, hz), "{accel} at {hz:?}");
+        }
     }
 
     /// A VM drawn on the CPU is told of, by the implementation's name, while it runs and until its
@@ -8192,8 +8391,16 @@ mod tests {
             assert_eq!(end.end, End::OutOfMemory, "{line}");
             assert_eq!(
                 format!("{}. {}", end.why, end.next("kv-26").unwrap()),
-                "this computer ran out of memory, and the system ended the VM. Close programs, or \
+                "this computer ran short of memory, and the system ended the VM. Close programs, or \
                  give it less with reims-ctl set kv-26 --memory SIZE, and start it again"
+            );
+            assert_eq!(
+                end.listed("kv-26").unwrap(),
+                format!(
+                    "kv-26 is stopped: {}. {}",
+                    end.why,
+                    end.next("kv-26").unwrap()
+                )
             );
             // A cause in the log stands.
             assert_eq!(said(signal, line).end, End::Exited);
@@ -8201,6 +8408,7 @@ mod tests {
             assert_eq!(said(fatal, line).end, End::Fault);
         }
         assert_eq!(said("", other).why, killed);
+        assert_eq!(said("", other).listed("kv-26"), None);
         assert!(said("", "").next("kv-26").unwrap().contains("report kv-26"));
         assert_eq!(ended_by(&run(traced, ""), &|| None).unwrap().why, killed);
         // A run of an earlier reims-ctl, and no run.
@@ -9179,6 +9387,25 @@ mod tests {
         assert!(crate::suspend::saved(&vm));
     }
 
+    /// A pin uses the chosen default or the explicit backend. A VM with nothing to pin
+    /// never lists the host's sound devices.
+    #[test]
+    fn a_pin_uses_the_backend_selected_for_this_start() {
+        use crate::vm::AudioStream::{Default, Device};
+
+        let mut audio = crate::vm::Audio::default();
+        assert_eq!(backend_for_pins(&audio, "pipewire"), None);
+        audio.input = Device("mic".into());
+        assert_eq!(backend_for_pins(&audio, "pipewire"), Some("pipewire"));
+        assert_eq!(backend_for_pins(&audio, "dsound"), None);
+        audio.input = Default;
+        audio.output = Device("speaker".into());
+        audio.backend = Some("alsa".into());
+        assert_eq!(backend_for_pins(&audio, "none"), Some("alsa"));
+        audio.enabled = false;
+        assert_eq!(backend_for_pins(&audio, "none"), None);
+    }
+
     /// An audio backend the VM's QEMU was not built with is refused, naming those it has; where
     /// they can't be told, or the VM names none, nothing is.
     #[test]
@@ -10107,7 +10334,7 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
             said[0].starts_with(
-                "macOS's first boot was cut short before it made its Data volume: the VM is back \
+                "macOS's first boot was cut short before its Data volume was ready: the VM is back \
                  as the restore left it for one more first boot (try 2 of 20), losing only what \
                  that boot wrote"
             ),
@@ -10158,7 +10385,7 @@ mod tests {
         let e = format!("{e:#}");
         assert!(
             e.contains(&format!(
-                "macOS's first boot was cut short before it made its Data volume, and {} holds no \
+                "macOS's first boot was cut short before its Data volume was ready, and {} holds no \
                  copy of the restored disk to start again from, which a restore keeps only where \
                  the file system makes clones: restore the VM again (reims-ctl delete t, then \
                  reims-ctl create t --ipsw)",
@@ -10175,6 +10402,67 @@ mod tests {
         }
         for c in [EACS_DISK, EACS_TRIES, EACS_AGAIN] {
             assert!(!vm.dir.join(c).exists(), "{c}");
+        }
+    }
+
+    /// Only a first boot that macOS's own reset ended is finished. One that was ended otherwise,
+    /// as macOS filled the Data volume it had just made, whose disk looks the same, starts again
+    /// from the restore's copies, which stay: a stop, the window's close, a signal, a kill or a
+    /// power cut, a reset from outside, a panic. A boot whose end no command saw is finished by the
+    /// line QEMU itself wrote, whatever the library wrote after it, and so is one whose log is gone.
+    #[test]
+    fn only_a_first_boot_that_macos_ended_itself_is_finished() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC, EACS_TRIES, testkit};
+        let reset = "2026-12-29T10:00:00Z qemu-system-aarch64: info: VM reset asked for: ";
+        let guest = format!("{reset}guest-reset\n");
+        let exit = "reims-vgpu: counts: rt-submit-barriers 5\n".repeat(4000);
+        let trace = |n: u32| Some(format!("qemu_system_shutdown_request reason={n}\n"));
+        for (how, lines, console, finished) in [
+            ("its reset", Some(guest.clone() + &exit), "Darwin\n", true),
+            ("a lost log", None, "", true),
+            ("a stop", trace(2), "", false),
+            ("the window's close", trace(5), "", false),
+            ("a signal", trace(4), "", false),
+            ("a kill or a power cut", Some(exit.clone()), "", false),
+            (
+                "another's reset",
+                Some(format!("{reset}host-qmp-system-reset\n")),
+                "",
+                false,
+            ),
+            (
+                "a panic",
+                Some(guest.clone()),
+                "panic(cpu 0 caller 0x1): why\n",
+                false,
+            ),
+        ] {
+            let env = crate::testenv::Env::new("first-boot-ends");
+            let (vm, t, n) = restored_vm(&env);
+            testkit::boot_by_eacs(&vm.dir, &t, &n);
+            std::fs::create_dir_all(vm.logs_dir()).unwrap();
+            std::fs::write(vm.serial_log(), console).unwrap();
+            if let Some(lines) = lines {
+                let head = "reims-ctl 0.1.0 started t at 2026-12-29 10:00:00 +0000\n#!/bin/sh\n\
+                            exec qemu-system-aarch64 \\\n  -trace qemu_system_shutdown_request\n\
+                            ----\n";
+                std::fs::write(vm.qemu_log(), format!("{head}{lines}")).unwrap();
+            }
+            let mut said = Vec::new();
+            let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+                said.push(s.to_string())
+            })
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.starts_with("the tests download nothing"), "{how}: {e}");
+            let kept = [EACS_ISC, EACS_AUX].map(|f| vm.dir.join(f).exists());
+            assert_eq!(kept, [!finished; 2], "{how}: {said:?}");
+            assert_eq!(vm.dir.join(EACS_TRIES).exists(), !finished, "{how}");
+            let says = match finished {
+                true => crate::first_boot::FINISHED,
+                false => "macOS's first boot was cut short before its Data volume was ready",
+            };
+            assert!(said[0].starts_with(says), "{how}: {said:?}");
         }
     }
 

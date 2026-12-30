@@ -12,6 +12,11 @@
 //! VM's disk here, which it answers without starting a VM ([`checked`]). It alone knows which CPUs it
 //! can run on and with which macOS it was tried, so reims-ctl keeps no list of either.
 //!
+//! Where the disk doesn't say which macOS it holds, as one may not that a macOS was cut off on, the VM
+//! runs on the accelerator all the same, where that can run on this computer: every arm64 macOS that
+//! reims-ctl installs is one Rootstock runs, and TCG is far too slow to be taken by mistake. One
+//! function answers so for a start and for all that is said of a VM ([`for_vm`]).
+//!
 //! Where it can, the VM runs with it alone, with TCG nowhere behind it, so what is said of the VM,
 //! and the sound devices it gets, are of what runs it. Everywhere else the VM runs on TCG, as it
 //! always did, and one line says why ([`note`]): the accelerator can't run it here, or was not tried
@@ -20,8 +25,9 @@
 //! Every other VM asks nothing, and where QEMU lists no such name, nothing is said.
 
 use crate::ask;
-use crate::host::{Arch, Host, Os, Profile};
+use crate::host::{Arch, Host, Os, Profile, ROOTSTOCK_MEMORY_MAX_MIB};
 use crate::vm::Vm;
+use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -69,6 +75,8 @@ pub struct Found {
     pub says: String,
     /// Those it lists that don't, each with why not, as a clause or sentence.
     pub refused: Vec<(String, String)>,
+    /// Why nobody knows which macOS the VM has, a clause, where the accelerator runs it without.
+    pub unread: Option<String>,
 }
 
 /// The answers this process has, by QEMU's binary and its modification time, which an update
@@ -180,6 +188,36 @@ pub fn commits_mib(
         .then_some(2 * memory_mib + 1024)
 }
 
+/// Refuses a start of `vm` with more memory than the accelerator of QEMU's own that would run it on
+/// `host` takes ([`ROOTSTOCK_MEMORY_MAX_MIB`]), and says how to give it less, which a create and a
+/// `set` say too. TCG takes more. A suspended VM comes back on what it was suspended on, with the
+/// memory it had, which can't change until then, so nothing is said of it.
+pub fn check_memory(vm: &Vm, host: Host) -> Result<()> {
+    let (has, name) = (vm.config.memory_mib, vm.name());
+    if has <= ROOTSTOCK_MEMORY_MAX_MIB
+        || crate::suspend::saved(vm)
+        || installed_for(vm, host).name.is_none()
+    {
+        return Ok(());
+    }
+    let most = ROOTSTOCK_MEMORY_MAX_MIB >> 10;
+    bail!(
+        "{name} has {} of memory, and arm64 VMs take at most {most} GB for now: lower Memory in its \
+         settings, or run reims-ctl set {name} --memory {most}G",
+        crate::vm::format_mib(has)
+    )
+}
+
+/// What a form notes of the `memory_mib` of a VM of `profile` that does not start with it
+/// ([`check_memory`]), as far as this process knows what runs it.
+pub fn memory_over(memory_mib: u64, profile: Profile) -> Option<String> {
+    let over = memory_mib > ROOTSTOCK_MEMORY_MAX_MIB;
+    (over && known(profile, Host::current()).own().is_some()).then(|| {
+        let most = ROOTSTOCK_MEMORY_MAX_MIB >> 10;
+        format!("Arm64 VMs take at most {most} GB for now.")
+    })
+}
+
 /// Whether what runs the CPU of a VM of `profile` on `host` can save it: KVM an x86-64 VM's, and an
 /// arm64 one's what runs it on an x86-64 host.
 pub fn suspends(profile: Profile, host: Host) -> bool {
@@ -214,7 +252,7 @@ pub fn installed(profile: Profile, host: Host) -> Found {
 }
 
 /// What a start of `vm` on `host` by `qemu` would run it on now: what QEMU has for the macOS on its
-/// disk.
+/// disk, or for any where the disk doesn't say which that is.
 pub fn for_vm(vm: &Vm, host: Host, qemu: &Path) -> Found {
     let profile = vm.config.profile;
     if !asks(profile, host) {
@@ -223,7 +261,10 @@ pub fn for_vm(vm: &Vm, host: Host, qemu: &Path) -> Found {
     let mut now = found(profile, host, qemu, None);
     if let Some(name) = now.name.clone() {
         let why_not = match versions(vm) {
-            Err(why) => Some(why),
+            Err(why) => {
+                now.unread = Some(why);
+                None
+            }
             Ok(versions) => versions.iter().find_map(|v| {
                 let refused = found(profile, host, qemu, Some(v)).refused;
                 let refusal = refused.into_iter().find(|(of, _)| *of == name);
@@ -397,12 +438,24 @@ pub fn refused_note(found: &Found, runs: &str) -> Option<String> {
     ))
 }
 
-/// Why TCG runs `vm` where QEMU lists an accelerator that could. None for a VM that runs on that now.
+/// Why TCG runs `vm` where QEMU lists an accelerator that could, or that this runs it though nobody
+/// knows which macOS it has. None for a VM that runs on that now, and for a suspended one, which
+/// comes back on what it was suspended on.
 pub fn note(vm: &Vm, host: Host) -> Option<String> {
-    if !asks(vm.config.profile, host) || (crate::runtime::running(vm) && of(vm, host).is_some()) {
+    if !asks(vm.config.profile, host)
+        || (crate::runtime::running(vm) && of(vm, host).is_some())
+        || crate::suspend::saved(vm)
+    {
         return None;
     }
-    refused_note(&installed_for(vm, host), "it runs")
+    let found = installed_for(vm, host);
+    refused_note(&found, "it runs").or_else(|| {
+        let name = found.name.as_ref().filter(|_| found.unread.is_some())?;
+        Some(format!(
+            "reims-ctl can't read which macOS it has, so it runs on {}",
+            called(name)
+        ))
+    })
 }
 
 /// What a start writes into its VM's QEMU log before the SHA-256 of the monitor it gives an
@@ -443,6 +496,9 @@ pub fn report(vm: &Vm, host: Host) -> Option<String> {
     let mut said = runs_on(name.as_deref(), &found.refused);
     if !found.says.is_empty() {
         said += &format!("it says: {}\n", found.says);
+    }
+    if let Some(why) = &found.unread {
+        said += &format!("{why}\n");
     }
     if asks(profile, host) {
         use crate::rootstock::{ABI, SHA256, URL};
@@ -785,7 +841,7 @@ mod tests {
     }
 
     /// Each VM is asked for by the macOS on its disk: one that the accelerator was not tried with
-    /// runs on TCG beside one that it runs, and so does one whose macOS can't be read.
+    /// runs on TCG beside one that it runs.
     #[test]
     fn each_vm_is_asked_for_by_its_macos() {
         let env = Env::new("engine-macos");
@@ -804,12 +860,58 @@ mod tests {
         assert_eq!(of(&new, LINUX).as_deref(), Some("swift"));
         assert_eq!(of(&old, LINUX), None);
 
-        std::fs::write(old.disk(), "no disk").unwrap();
-        assert_eq!(for_vm(&old, LINUX, &qemu).name, None);
-        assert!(note(&old, LINUX).unwrap().contains("macOS"));
         // A QEMU with no such accelerator says nothing of a VM, whatever is on its disk.
         let plain = stand_in(&env, "plain", "tcg\\n", CAN);
         assert_eq!(for_vm(&old, LINUX, &plain), Found::default());
+        std::fs::write(old.disk(), "no disk").unwrap();
+        assert_eq!(for_vm(&old, LINUX, &plain), Found::default());
+    }
+
+    /// A VM whose disk doesn't say which macOS it holds, as it can't be read or holds none that
+    /// reims-ctl finds, runs on the accelerator wherever that runs, and not on TCG: a start, what is
+    /// said of the VM and a report agree. It is on TCG where the accelerator can't run on this
+    /// computer, and a suspended VM is told nothing, as it comes back on what it was suspended on.
+    #[test]
+    fn a_vm_whose_macos_is_unknown_runs_on_the_accelerator() {
+        let env = Env::new("engine-unread");
+        let qemu = stand_in(&env, "q", "swift\\n", &format!("{NOT_15}\n{CAN}"));
+        let cannot = stand_in(&env, "cannot", "swift\\n", "echo 'no /dev/kvm'; exit 1");
+        for (case, why) in [
+            ("unread", "reims-ctl can't tell which macOS it has: "),
+            ("empty", "reims-ctl finds no macOS on its disk"),
+        ] {
+            let mut vm = vm_with(&env, "15.6.1");
+            vm.dir = env.root.join(case);
+            std::fs::create_dir_all(vm.logs_dir()).unwrap();
+            match case {
+                "empty" => std::fs::write(vm.disk(), vec![0; 1 << 20]).unwrap(),
+                _ => std::fs::create_dir_all(vm.disk()).unwrap(),
+            }
+            env.set("REIMS_CTL_QEMU", &qemu);
+            let found = for_vm(&vm, LINUX, &qemu);
+            assert_eq!(found.name.as_deref(), Some("swift"), "{case}");
+            assert_eq!(found.refused, [], "{case}");
+            let unread = found.unread.unwrap();
+            assert!(unread.starts_with(why), "{case}: {unread}");
+            assert_eq!(of(&vm, LINUX).as_deref(), Some("swift"), "{case}");
+            let said = "reims-ctl can't read which macOS it has, so it runs on swift";
+            assert_eq!(note(&vm, LINUX).as_deref(), Some(said), "{case}");
+            let said = report(&vm, LINUX).unwrap();
+            assert!(said.starts_with("runs on swift\n"), "{case}: {said}");
+            assert!(said.contains(&format!("\n{unread}\n")), "{case}: {said}");
+
+            env.set("REIMS_CTL_QEMU", &cannot);
+            assert_eq!(for_vm(&vm, LINUX, &cannot).name, None, "{case}");
+            let said = note(&vm, LINUX).unwrap();
+            assert!(
+                said.ends_with("not on swift: no /dev/kvm"),
+                "{case}: {said}"
+            );
+
+            env.set("REIMS_CTL_QEMU", &qemu);
+            std::fs::create_dir_all(vm.dir.join("suspended")).unwrap();
+            assert_eq!(note(&vm, LINUX), None, "{case}");
+        }
     }
 
     /// What is said of an accelerator that didn't start begins with its reason: QEMU 11.1's words
@@ -886,6 +988,44 @@ mod tests {
             "{said}"
         );
         assert_eq!(asked(&env, "q").len(), 4);
+    }
+
+    /// A VM with more memory than Rootstock starts with is refused before QEMU, with what to do, and
+    /// its form notes it. One with just that much starts, and so does one on TCG, which takes more,
+    /// and a suspended one, whose memory can't change.
+    #[test]
+    fn more_memory_than_the_accelerator_takes_is_refused() {
+        let env = Env::new("engine-memory");
+        let qemu = stand_in(&env, "q", "swift\\ntcg\\n", NOT_15);
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let mut vm = vm_with(&env, "27.3");
+        let mut older = vm_with(&env, "15.6");
+        let most = ROOTSTOCK_MEMORY_MAX_MIB;
+        vm.config.memory_mib = most;
+        assert!(check_memory(&vm, LINUX).is_ok());
+        (vm.config.memory_mib, older.config.memory_mib) = (48 << 10, 48 << 10);
+        let name = vm.name().to_owned();
+        std::fs::write(vm.dir.join("aux.img"), "").unwrap();
+        let starts = |vm: &Vm| crate::runtime::preflight(vm, LINUX);
+        for refused in [starts(&vm), check_memory(&vm, WINDOWS)] {
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "{name} has 48 GB of memory, and arm64 VMs take at most 32 GB for now: lower \
+                     Memory in its settings, or run reims-ctl set {name} --memory 32G"
+                )
+            );
+        }
+        assert!(check_memory(&older, LINUX).is_ok());
+        assert_eq!(crate::vm::parse_size_mib("32G").unwrap(), most);
+        if Host::current() == LINUX || Host::current() == WINDOWS {
+            let said = "Arm64 VMs take at most 32 GB for now.";
+            assert_eq!(memory_over(most + 1, ARM).as_deref(), Some(said));
+            assert_eq!(memory_over(most, ARM), None);
+            assert_eq!(memory_over(most + 1, Profile::Q35X86_64), None);
+        }
+        std::fs::create_dir(vm.dir.join("suspended")).unwrap();
+        starts(&vm).unwrap();
     }
 
     /// A report doesn't say of the accelerator that runs the VM that it can't, as where the disk was

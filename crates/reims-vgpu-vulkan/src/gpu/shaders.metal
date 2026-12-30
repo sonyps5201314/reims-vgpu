@@ -34,6 +34,79 @@ fragment float4 displayPresentFragment(PresentVertex in [[stage_in]],
     return frame.sample(frame_sampler, in.tex);
 }
 
+// ---- A frame larger than its place ----
+//
+// One filtered sample reads the texels beside a pixel's centre alone, so of a frame drawn at half
+// its size and under it skips texels, and before that weighs a texel by where the pixels' centres
+// fall: a line of one texel comes out dark in one place and faint in the next. These functions
+// average the frame over the whole pixel instead.
+
+// The most filtered samples of a pixel along one axis. A frame of more than twice that, less one,
+// texels a pixel (kFrameSampleWhole) is averaged over as many samples spread evenly over the pixel.
+constant uint kFrameSamples = 4;
+constant float kFrameSampleWhole = float(2 * kFrameSamples - 1);
+
+// Along one axis, the texels a pixel covers: from `from` to `to`, `samples` filtered samples of them.
+struct FrameSpan {
+    float from;
+    float to;
+    uint samples;
+    bool whole;
+};
+
+// The texels of an axis of `size` texels that a pixel at the coordinate `at` covers, the next
+// pixel's coordinate `step` on. Where the frame is no larger than its place along the axis it is
+// one texel's width about the pixel's centre, over which the average is the filtered sample's.
+static FrameSpan frame_span(float at, float step, float size) {
+    float width = max(abs(step) * size, 1.0f);
+    FrameSpan span;
+    span.from = at * size - width * 0.5f;
+    span.to = span.from + width;
+    span.whole = width <= kFrameSampleWhole;
+    float texels = ceil(span.to) - floor(span.from);
+    span.samples = span.whole ? clamp(uint(ceil(texels * 0.5f)), 1u, kFrameSamples) : kFrameSamples;
+    return span;
+}
+
+// Sample `i` of `span`: where it lies, in texels, and its weight. Each takes two texels beside
+// each other by the part of the pixel each covers, as the filter weighs them between their centres.
+static float2 frame_span_sample(FrameSpan span, uint i) {
+    if (!span.whole) {
+        float part = 1.0f / float(span.samples);
+        return float2(mix(span.from, span.to, (float(i) + 0.5f) * part), part);
+    }
+    float texel = floor(span.from) + float(2 * i);
+    float first = saturate(min(texel + 1.0f, span.to) - max(texel, span.from));
+    float second = saturate(min(texel + 2.0f, span.to) - max(texel + 1.0f, span.from));
+    float both = first + second;
+    float between = both > 0.0f ? second / both : 0.0f;
+    return float2(texel + 0.5f + between, both / (span.to - span.from));
+}
+
+// The frame's average over the pixel at `tex`, of the values one filtered sample answers. Up to 3
+// texels a pixel each way it takes at most 2 x 2 samples.
+static float4 frame_average(texture2d<float> frame, float2 tex) {
+    float2 size = float2(frame.get_width(), frame.get_height());
+    FrameSpan across = frame_span(tex.x, dfdx(tex.x), size.x);
+    FrameSpan down = frame_span(tex.y, dfdy(tex.y), size.y);
+    float4 sum = float4(0.0f);
+    for (uint y = 0; y < down.samples; y++) {
+        float2 row = frame_span_sample(down, y);
+        for (uint x = 0; x < across.samples; x++) {
+            float2 column = frame_span_sample(across, x);
+            float2 at = float2(column.x, row.x) / size;
+            sum += frame.sample(frame_sampler, at, level(0.0f)) * (column.y * row.y);
+        }
+    }
+    return sum;
+}
+
+// displayPresentFragment of a frame larger than its place.
+fragment float4 displayPresentAverageFragment(PresentVertex in [[stage_in]],
+                                              texture2d<float> frame [[texture(0)]]) {
+    return frame_average(frame, in.tex);
+}
+
 // ---- The graphics device's display pipe colour ----
 
 // The display pipe's colour (reims-vgpu's graphics/color.rs, written by graphics/sink.rs): the
@@ -94,6 +167,17 @@ fragment float4 displayPipeColorFragment(PresentVertex in [[stage_in]],
     return float4(display_pipe_color(v, color, plane_gamma, pre_gamma, post_gamma), 1.0f);
 }
 
+// displayPipeColorFragment of a frame larger than its place: the colour of the average.
+fragment float4 displayPipeColorAverageFragment(PresentVertex in [[stage_in]],
+                                                texture2d<float> frame [[texture(0)]],
+                                                constant DisplayPipeColor &color [[buffer(0)]],
+                                                device const float4 *plane_gamma [[buffer(1)]],
+                                                device const float4 *pre_gamma [[buffer(2)]],
+                                                device const float4 *post_gamma [[buffer(3)]]) {
+    float3 v = frame_average(frame, in.tex).rgb;
+    return float4(display_pipe_color(v, color, plane_gamma, pre_gamma, post_gamma), 1.0f);
+}
+
 // The display pipe's colour as a table of every input value (graphics/sink.rs): for a colour with
 // no matrix, each output channel depends only on the same channel's input, and a frame whose
 // channels take `n` values (an 8-bit or 10-bit unorm surface, the scanout among them) has `n`
@@ -122,7 +206,7 @@ fragment float4 displayPipeLutFragment(PresentVertex in [[stage_in]],
 // 0 for a row with no margin, whose last word keeps the input's bytes past the row (a decode's
 // copy into its output's planes, graphics/vaapi/gpu_copy.rs); the input's words a row, its rows
 // and its words from one row to the next; how the input lays its words out: 0 linear, 1 in
-// Intel's Y tiles; and the bytes of a sample. videoEncodeFillTexture takes the same of a plane it
+// Intel's Y tiles, 2 in its Tile4; and the bytes of a sample. videoEncodeFillTexture takes the same of a plane it
 // reads from its image, whose texels are of `unit` bytes, and reads neither place in a buffer.
 struct VideoFillPlane {
     uint first;
@@ -147,12 +231,19 @@ static uint video_fill_from(constant VideoFillPlane &plane, uint x) {
 // Where word `x` of row `y` of a plane of the input lies, in words from the plane's first: rows
 // `pitch_words` apart where linear; in Intel's Y tiles, 4 KiB tiles of 128 bytes by 32 rows,
 // `pitch_words / 32` of them to a row of tiles, each 8 columns of 16 bytes by 32 rows one after
-// another, a column's rows 16 bytes apart (the VA crate's `TargetTiling::byte_at`).
+// another, a column's rows 16 bytes apart; in Intel's Tile4, the same tiles of blocks of 64 bytes
+// by 8 rows, 2 to a row, each of pieces of 16 bytes by 4 rows, 4 to a row (the VA crate's
+// `TargetTiling::byte_at`).
 static uint video_fill_word_at(uint x, uint y, uint pitch_words, uint tiling) {
     if (tiling == 0) {
         return y * pitch_words + x;
     }
     uint tile = (y >> 5) * (pitch_words >> 5) + (x >> 5);
+    if (tiling == 2) {
+        uint block = ((y & 31) >> 3) * 2 + ((x & 31) >> 4);
+        uint piece = ((y & 7) >> 2) * 4 + ((x & 15) >> 2);
+        return tile * 1024 + block * 128 + piece * 16 + (y & 3) * 4 + (x & 3);
+    }
     return tile * 1024 + ((x & 31) >> 2) * 128 + (y & 31) * 4 + (x & 3);
 }
 
@@ -212,7 +303,7 @@ kernel void videoEncodeFill(device const uint *source [[buffer(0)]],
 // source as bound and the bytes from one of its rows to the next, the same of its interleaved
 // Cb/Cr plane, as many rows; the frame's pixels a row (even) and its rows; the input's pixels a
 // row, a word each, and its rows; its words from one row to the next, and how it lays them out: 0
-// linear, 1 in Intel's Y tiles.
+// linear, 1 in Intel's Y tiles, 2 in its Tile4.
 struct VideoRepackY210 {
     uint luma_first;
     uint luma_pitch;

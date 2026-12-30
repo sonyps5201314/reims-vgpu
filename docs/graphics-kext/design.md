@@ -3245,7 +3245,8 @@ its size, and its draw scales the frame to fill it: the host draws what the
 display shows by
 one rule, a copy where the frame (the scanout, or a presented surface) is the
 size of its place in the window, and otherwise a draw of the display's present
-shaders that samples it over the place, filtering linearly; the scanout is
+shaders that samples it over the place, filtering linearly, or where the frame
+is drawn at under half its size averages it over each of the window's pixels; the scanout is
 sampled through a texture over its pixels in the pages' import below, in
 place. A mode whose height is less than two rows from the window's ratio fills
 the window, and the pointer maps through the image as at any mode
@@ -5204,7 +5205,12 @@ after it is posted and before its commit returns (selector 0x10c: the queue,
 the buffer's seqno, and a pair of the block's offset and the surface's
 IOSurfaceID for each surface), or in the call by which the kext publishes it ("A
 commit behind held messages is one call"), and its completion retires the
-queue's writes up to it once any copy is written back (selector 9). Only a
+queue's writes up to it once any copy is written back (selector 9). Where the
+host finishes the buffer before the commit has named it, the completion names
+its writes, then retires them: a CPU lock asks for a download only after a write
+the kext was told of. A buffer that signals an event names them before it is
+posted, as a program may lock the surface once the event is at its value, and
+one with a scheduled handler before that handler runs. Only a
 holder of a block names it, only for one of its own queues, and the kext keeps a
 block's surface only where the surface's memory holds the block's pages, so no
 process makes another's locks wait (§14, "CPU locks").
@@ -5818,6 +5824,33 @@ device's life, and the kext reads it once.
   none, which fails its command buffer as out of memory. The rings, command buffers' bodies,
   surface copy blocks, the scanout and the cursor stay in the region, and
   the ICB slots where they were (the kext's chunks, else the region).
+- **Where a Shared heap's bytes lie.** Over its block, as made, and where
+  the GPU has memory of its own (`hasUnifiedMemory` NO), in that memory from
+  the post of the first command buffer that names the heap or a buffer in it
+  until an app asks for what only the block can give: a buffer's `contents`,
+  a GPU address in the heap, a texture in it. macOS 27's MPSGraph keeps a
+  graph's intermediates in Shared heaps and never asks, and over the block
+  every kernel read and write of them crosses the PCIe link. The bundle makes
+  the heap again under its own id, `HEAP_CREATE` as a Private one and later
+  `HEAP_OVER_POOL` over its block, and each buffer in it with
+  `BUFFER_AT_OFFSET`, so the host sees only commands it had: it lets go of
+  what an id named before once nothing uses that any more. The heap reads zero
+  there, as the host zeroes each heap it makes in a Private block ("A block's
+  bytes", below). The first ask waits
+  for the command buffers in flight that name the heap, has the bytes copied
+  once into the block and leaves the heap there for good, so the CPU and the
+  GPU never have two copies to keep in step. A heap goes to the GPU's memory
+  only while the process's such heaps take at most half of
+  `recommendedMaxWorkingSetSize` and all it holds at most the whole, and only
+  by a command buffer that cannot wait for the app: one that waits for an
+  event not yet at its value, and any posted while the process has such a one
+  posted, runs with the heaps it names over their blocks. A heap that hadn't
+  gone yet goes at the next commit that names it once none before it is in
+  flight and nothing waits, with one copy of the bytes the GPU wrote; one that
+  had is back over its block for good, so none goes back and forth. A process that
+  asked for eight such heaps' bytes, and for more than half of all that went,
+  keeps its next heaps over their blocks. The block stays the heap's
+  throughout (`RgfxHeapHome.hpp`).
 - **Empty slabs kept.** A class keeps two empty slabs of the pool, and
   large buffers' own slabs are cached, as the region's are ("Shared and
   Managed buffers lie in slabs", above), each for 2 s at most, the cache up
@@ -5864,6 +5897,13 @@ its kext sets that bit and the device took the feature.
   nothing and keeps no list of blocks: the host holds each against the
   context. The take happens on the thread whose create found no room, and
   only then.
+- **A block's bytes.** Neither a take nor a give zeroes a block, so it comes
+  with what another process may have left in it, and a range used again with
+  what its last object did. The host zeroes the range of each buffer and heap
+  it makes there, with a GPU fill that nothing waits for: after the work that
+  named the range's last object, whose destroy comes only once that work has
+  completed, and before every command buffer the guest posts after the create,
+  on any queue.
 - **What a block holds.** A take says what the context will place in its block,
   the `PRIVATE_TAKE`'s `holds`: `RGFX_PRIVATE_HOLDS_BUFFERS`, buffers alone, or
   `RGFX_PRIVATE_HOLDS_ANYTHING`. The bundle takes one kind for its Private
@@ -5886,22 +5926,30 @@ its kext sets that bit and the device took the feature.
   where its desktop alone held no more (**measured** on an Iris Xe, a macOS
   14.8.10 guest). On a host that mixes, the same program held what it did before
   the two kinds (**measured** on a Radeon RX 7900 XTX: 561 MiB of blocks at
-  most, and 674 MiB kept apart). In ordinary use, on a card that needs them
-  apart, it is 32 to 64 MiB of blocks (**measured** on a GeForce RTX 2080 of 8
-  GiB, a macOS 14.8.10 guest, the memory read at the same moments of both runs):
+  most, and 674 MiB kept apart).
 
-  | in use | blocks before, now | the process's memory by the driver's account before, now |
-  |---|---|---|
-  | the desktop | 160, 208 MiB | 609, 657 MiB |
-  | and Safari with three pages | 768, 832 MiB | 822, 928 MiB |
-  | and a full-HD film in a fourth, after 20 s | 784, 848 MiB | 1073, 1173 MiB |
-  | after 45 s | 784, 816 MiB | 1073, 1153 MiB |
-  | after 70 s | 784, 816 MiB | 1076, 1156 MiB |
+  A host keeps the kinds apart only where rt has other memory for the buffers
+  (its `Device::keeps_buffer_blocks_apart`): on an NVIDIA card with resizable
+  BAR on, from driver 580, whose memory that the host sees is on the card's main
+  heap and is never compressed. With resizable BAR off, blocks of both kinds
+  would come of one memory, and the host mixes. In ordinary use keeping them
+  apart took about 32 to 64 MiB of blocks (**measured** on a GeForce RTX 2080 of
+  8 GiB with resizable BAR off, which was told to keep them apart until the host
+  took rt's word, a macOS 14.8.10 guest, one boot of each):
 
-  It was one boot of each. At the desktop two boots of one version differed by
-  as much as 48 MiB, and the build of before was older in more than this,
-  metal2vulkan's version too, so not all of the difference need be the two
-  kinds'.
+  | in use | blocks before the two kinds | kept apart | mixed again |
+  |---|---|---|---|
+  | the desktop | 160 MiB | 208 MiB | 176 MiB |
+  | and Safari with three pages | 768 MiB | 832 MiB | 720 MiB |
+  | and a full-HD film in a fourth, after 20 s | 784 MiB | 848 MiB | 752 MiB |
+  | after 45 s | 784 MiB | 816 MiB | 752 MiB |
+  | after 70 s | 784 MiB | 816 MiB | 752 MiB |
+
+  The figures compare only roughly: at the desktop two boots of one version
+  differed by as much as 48 MiB, the first build was older in more than this,
+  metal2vulkan's version too, and in the last boot each moment is counted from
+  the page being drawn, not from its opening. The driver's account of the
+  process was 30 to 180 MiB below the boot kept apart at the same moments.
 
   The word is a promise that lets the host give the buffers' blocks memory that
   a texture of the GPU's own layout cannot lie in. The textures over a buffer's

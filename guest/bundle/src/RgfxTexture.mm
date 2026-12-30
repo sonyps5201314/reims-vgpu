@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "RgfxManagedLayout.hpp"
+#include "RgfxMpsCaller.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp" // RgfxSerializer, RgfxTextureDescriptor (wire)
 #include "../../kext/src/RgfxUserClientABI.hpp" // kRgfxKextFeatureSharedTextures
@@ -305,6 +306,8 @@ std::shared_ptr<RgfxTextureUploads> rgfxTextureUploads(id<MTLDevice> device)
 	return [(id<RgfxTextureUploading>)device textureUploads];
 }
 
+} // namespace
+
 // Commits `cb`, a copy on `device`'s copy queue, out of a texture where `reads`, else into one, and
 // waits for it: whether the device made it.
 bool rgfxMakeCopy(id<MTLDevice> device, id<MTLCommandBuffer> cb, bool reads)
@@ -320,6 +323,8 @@ bool rgfxMakeCopy(id<MTLDevice> device, id<MTLCommandBuffer> cb, bool reads)
 	[cb waitUntilCompleted];
 	return cb.status == MTLCommandBufferStatusCompleted;
 }
+
+namespace {
 
 // Copies the rows of `shape` from `src` to `dst`, each side's rows and images its own bytes apart.
 void rgfxCopyRows(const RgfxCopyShape &shape, uint8_t *dst, uint64_t dstRow, uint64_t dstImage,
@@ -1551,6 +1556,7 @@ bool rgfxShadersReadBorders(void)
 		return nil;
 	}
 	RgfxEndDrawCopies(buffer); // the texture's writes are the buffer's
+	RgfxSettleHeap(buffer);    // and the CPU may reach its texels
 	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
 	// Over a buffer over the app's own pages, the create returns once the device made the
 	// texture, where the kext takes such creates answered: a make over pages may copy their bytes
@@ -1873,7 +1879,20 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 // --- MTLTexture shape (from the stored descriptor) ---------------------------
 
 RGFX_ANSWERS(MTLTextureType, textureType, static_cast<MTLTextureType>(_desc.texture_type))
-RGFX_ANSWERS(MTLPixelFormat, pixelFormat, static_cast<MTLPixelFormat>(_desc.pixel_format))
+// Metal's table of formats has BGRA10_XR, BGR10_XR and their _sRGB twins for Apple families alone,
+// which the device does not answer, so MPS ends the process at a texture of one. In an arm64 guest,
+// whose apps draw in them, it alone gets another format for them (rgfxFormatForMps), which it can
+// use: it reads and writes a texture on the GPU, which converts the values.
+- (MTLPixelFormat)pixelFormat
+{
+	const auto format = static_cast<MTLPixelFormat>(_desc.pixel_format);
+#if defined(__arm64__)
+	const MTLPixelFormat forMps = rgfxFormatForMps(format);
+	if (forMps != format && rgfxCalledByMps(__builtin_return_address(0)))
+		return forMps;
+#endif
+	return format;
+}
 RGFX_ANSWERS(NSUInteger, width, _desc.width)
 RGFX_ANSWERS(NSUInteger, height, _desc.height)
 RGFX_ANSWERS(NSUInteger, depth, _desc.depth)

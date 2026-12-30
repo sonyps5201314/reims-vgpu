@@ -17,7 +17,8 @@ and moves origin's development and master to it.
    A branch with a fix of product code, a `:bug:` commit, and no test added or changed in it is
    refused, but where the fix's message has a line `No test: WHY`, which the landing prints. So is a
    fix without a line that says what keeps its kind from coming back, `Guard: ...`, in its message or a
-   later commit's of its branch.
+   later commit's of its branch. So is a landing with a commit that names one of QEMU's its tip's does not
+   hold.
 3. The cheap legs run first, together. One red stops the landing there.
 4. The other legs run together. The first red cancels the rest. A GPU leg whose few failing tests
    pass when run once more, by themselves on the card, is green, but not where one's process died by a
@@ -90,8 +91,9 @@ names the CPUs that a job may have on a machine.
 land.macdriver "DIRECTORY@COMMIT" is a repository to carry to the Mac with KosmicKrisp in it
 (scripts/internal/mac-tests.sh), where Homebrew's mesa is not installed. land.streams is a directory every
 Linux machine has, where the conformance suite keeps its streams between runs
-(scripts/internal/conformance.sh). land.qemuimg is a qemu-img that runs on every Linux machine, for
-reims-ctl's tests, which fail on a machine without one.
+(scripts/internal/conformance.sh), and where the ignored VA-API tests of reims-vgpu read them. land.qemuimg
+is a qemu-img that runs on every Linux machine, for reims-ctl's tests, which fail on a machine without one.
+land.tools is a directory every Linux machine has, with the cbindgen that the lints run on a machine without one.
 """
 
 import argparse
@@ -120,7 +122,11 @@ CTL = ("crates/reims-ctl", "crates/reims-ctl-gui", "crates/reims-restore")
 
 # The tests' files are in a folder with a space, an apostrophe and letters outside ASCII in its name, as a person's
 # may be, and as in GitHub's runs of them (.github/odd-host.sh).
-CTL_TESTS = 'export TMPDIR="${TMPDIR:?}/Zoë Łuk\'s VMs"; mkdir -p "$TMPDIR"\n$LAND_CTL_TESTS'
+CTL_FOLDER = 'export TMPDIR="${TMPDIR:?}/Zoë Łuk\'s VMs"; mkdir -p "$TMPDIR"\n'
+CTL_TESTS = CTL_FOLDER + "$LAND_CTL_TESTS"
+# How a source of reims-ctl's shows that a test in it reads every source: it picks the files of a directory that end
+# in `.rs`.
+READS_ALL = '== "rs")'
 
 
 def ctl_tests(sources=None):
@@ -137,6 +143,13 @@ def ctl_tests(sources=None):
             module = "::".join(above) or ("tests" if name in ("lib", "main") else name)
             asked.setdefault(found[1], set()).add(f"test(/^{module}::/)")
     return "\n".join(f"{line.format(w)} --no-tests=pass -E '{' | '.join(sorted(asked[w]))}'" for w in CTL if w in asked)
+
+
+def ctl_sources(repo, tip):
+    """nextest's calls for the modules of reims-ctl's at TIP with a test that reads every source (READS_ALL)."""
+    found = git("grep", "-lF", READS_ALL, tip, "--", *(f"{w}/*/src/*.rs" for w in CTL), *(f"{w}/src/*.rs" for w in CTL),
+                cwd=repo, check=False).stdout
+    return ctl_tests([line.partition(":")[2] for line in found.splitlines()])
 
 
 class Step:
@@ -164,6 +177,17 @@ class Archive:
         self.kinds, self.arguments = kinds, arguments
 
 
+# The tests of the video arms on a card, which `cargo test` leaves out (#[ignore]): the video crate's, and those of
+# reims-vgpu's arms over it. Not NVENC's and NVDEC's timing run, nor the two tests whose streams no machine keeps
+# (crates/reims-vgpu-video/tools/nv-streams.sh makes them).
+VIDEO_VAAPI = ("package(reims-vgpu-video) & test(/^vaapi::/)"
+               " | package(reims-vgpu) & test(/^graphics::(vaapi::|video_harness::card::.*_on_va_api$)/)")
+VIDEO_NVIDIA = ("package(reims-vgpu-video) & test(/^nvidia::/)"
+                " | package(reims-vgpu) & test(/^graphics::(nvidia::|video_harness::card::.*_on_nvdec$)/)"
+                " - test(/^graphics::nvidia::tests::(landing::time_each_way_a_picture_lands"
+                "|an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it"
+                "|a_4_4_4_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_again)$/)")
+
 # In the order they are printed.
 LEGS = {
     # The lints of the crates the change reaches (xtask/src/since.rs), for both Linux targets and Windows, and xtask's
@@ -175,14 +199,18 @@ LEGS = {
     # person's computer, and three landings' lints there at once brought it to a load of 240.
     "lints-mac": Leg("linux", [Step("scripts/internal/mac-lints.sh library", 25, 6)], cheap=True),
     "ctl-lints": Leg("linux", [Step("scripts/internal/mac-lints.sh ctl", 25, 6)], cheap=True),
-    "ctl-tests": Leg("linux", [Step(CTL_TESTS, 30, 8)], cheap=True),
+    # The tests that read every source of reims-ctl's, which any change to one can turn red, a test's own among them.
+    "ctl-sources": Leg("linux", [Step(CTL_FOLDER + "$LAND_CTL_SOURCES", 15, 7)], cheap=True),
+    "ctl-tests": Leg("linux", [Step(CTL_TESTS, 30, 7)], cheap=True),
     "tests-mac": Leg("mac", [
         Step("scripts/internal/mac-tests.sh build", 40, 7),
         Step("scripts/internal/mac-tests.sh device", 20, 8, gpu=True),
     ]),
     "tests-gpus": Archive(("amd", "nvidia", "intel")),
-    "video-amd": Archive(("amd",), "--run-ignored", "only", "-E", "package(reims-vgpu-video) & test(/^vaapi::/)"),
-    "video-nvidia": Archive(("nvidia",), "--run-ignored", "only", "-E", "package(reims-vgpu-video) & test(/^nvidia::/)"),
+    # On Intel too: its driver lays an encoder's inputs out in tiles, and the test that holds a filled frame to an
+    # uploaded one byte for byte is left out on a Radeon until its machine has Linux 7.3.10 (.config/nextest.toml).
+    "video-vaapi": Archive(("amd", "intel"), "--run-ignored", "only", "-E", VIDEO_VAAPI),
+    "video-nvidia": Archive(("nvidia",), "--run-ignored", "only", "-E", VIDEO_NVIDIA),
     "conformance": Leg("conformance", [Step("scripts/internal/conformance.sh", 60, 7, gpu=True)]),
     "videotoolbox": Leg("mac", [Step("crates/reims-vgpu-video/tools/vt-check.sh", 40, 12, gpu=True)]),
 }
@@ -196,8 +224,10 @@ RULES = [(re.compile(pattern), legs) for pattern, legs in (
     (rf"^({BUILD}|\.config/|clippy\.toml|rustfmt\.toml|xtask/|tests/|crates/reims-vgpu[^/]*/)", ("lints",)),
     (r"^crates/reims-vgpu.*/(macos|videotoolbox)(/|\.rs$)", ("lints-mac",)),
     (rf"^({BUILD}|tests/|crates/reims-vgpu(-vulkan|-c|-graphics|-video)?/(?!tools/))", DEVICE_LEGS),
-    (r"^crates/reims-vgpu(-video/(?!tools/)|/src/(video|graphics/(vaapi|video)))", ("video-amd",)),
+    (r"^crates/reims-vgpu(-video/(?!tools/)|/src/(video|graphics/(vaapi|video)))", ("video-vaapi",)),
     (r"^crates/reims-vgpu(-video/(?!tools/)|/src/(video|graphics/(nvidia|video)))", ("video-nvidia",)),
+    # The kernels that write a VA-API encoder's inputs and copy a decoded picture are among the platform's.
+    (r"^crates/reims-vgpu-vulkan/(src/gpu/shaders\.metal|metallibs/shaders\.metallib)$", ("video-vaapi",)),
     (r"^crates/reims-vgpu-video/src/(vaapi|codec)", ("conformance",)),
     (r"^crates/reims-vgpu(-video/src/(videotoolbox|codec)|/src/graphics/videotoolbox)", ("videotoolbox",)),
     # reims-ctl: its legs are clippy, and the tests of the modules that changed or read a changed file (Plan).
@@ -263,6 +293,11 @@ class Plan:
         self.ctl = ctl_tests([*self.paths, *self.readers(repo, tip, [f"{w}/*.rs" for w in CTL])])
         if self.ctl:
             legs.add("ctl-tests")
+        self.sources = ""
+        if any(path.endswith(".rs") and path.startswith(tuple(f"{w}/" for w in CTL)) for path in self.paths):
+            self.sources = ctl_sources(repo, tip)
+        if self.sources:
+            legs.add("ctl-sources")
         self.legs = [name for name in LEGS if name in legs]
         self.unknown = unknown
 
@@ -666,7 +701,7 @@ VENDORS = {"amd": "1002", "nvidia": "10de", "intel": "8086"}
 def with_the_suite(legs):
     """The legs of ignored tests among LEGS that tests-gpus runs in its own jobs, after the suite of their card: the
     archive has their tests, so they need no build and no unpacking of their own."""
-    return [name for name in legs if name in ("video-amd", "video-nvidia")] if "tests-gpus" in legs else []
+    return [name for name in legs if name in ("video-vaapi", "video-nvidia")] if "tests-gpus" in legs else []
 
 
 def archive_line(leg, repo, cards=(), repeat=None, folded=()):
@@ -730,19 +765,23 @@ class Landing:
         return git("rev-parse", "HEAD", cwd=self.tree)
 
     def filled(self, body):
-        return body.replace("$LAND_BASE", self.base).replace("$LAND_CTL_TESTS", self.ctl)
+        body = body.replace("$LAND_BASE", self.base).replace("$LAND_CTL_TESTS", self.ctl)
+        return body.replace("$LAND_CTL_SOURCES", ctl_sources(self.tree, "HEAD")) if "$LAND_CTL_SOURCES" in body else body
 
     def job(self, name, number, leg, step, words, extra=(), body=None, retry=""):
         """(exit code, its log's path, its workspace) of one job."""
         tip = self.head()
         text = shell(self.filled(body or step.body))
+        tools = git("config", "--get", "land.tools", cwd=self.repo, check=False).stdout.strip()
+        if tools and leg.kind == "lints":
+            text = f'PATH="$PATH:{tools}"\n{text}'
         log = self.out / f"{tip[:12]}-{name}-{number}.log"
         again = f"-{int(time.time())}" if name in self.options.again else retry
         (self.out / f"{tip[:12]}-{name}.on").write_text(" ".join(words))
         carry = (driver(self.repo) if "mac-tests.sh build" in text else []) + [
             x for named in self.runtime for x in ("--carry", named)]
         streams = git("config", "--get", "land.streams", cwd=self.repo, check=False).stdout.strip()
-        if streams and "conformance.sh" in text:
+        if streams and ("conformance.sh" in text or "test-archive.sh" in text):
             carry += ["--env", f"STREAMS={streams}"]
         qemu_img = git("config", "--get", "land.qemuimg", cwd=self.repo, check=False).stdout.strip()
         if qemu_img and name == "ctl-tests":
@@ -899,7 +938,9 @@ class Landing:
         for kind in missing:
             say(f"{name}: NOT RUN on {kind}: git's configuration names no machine for it (land.{kind})")
         logs = self.out / f"{self.head()[:12]}-{name}"
+        streams = git("config", "--get", "land.streams", cwd=self.repo, check=False).stdout.strip()
         code, log = self.here(name, ["env", f"PRIORITY={self.options.priority}", f"OUT={logs}", f"LANE=land-{name}",
+                                     *([f"STREAMS={streams}"] if streams else []),
                                      *(f"CARRY={named}" for named in self.runtime), *line],
                               lambda log: self.cards_alone(name, leg, log))
         if code == 0:  # each card's is held for a run again of what failed
@@ -1212,6 +1253,15 @@ def freeze(repo, main, url, branches, after):
     return out, base
 
 
+def refuse_empty(repo, main, base, branches):
+    """Stops where one of BRANCHES has no commit that BASE lacks: its work is elsewhere, and the others would land
+    without it."""
+    for branch in branches:
+        commit = git("rev-parse", "--verify", f"{branch}^{{commit}}", cwd=repo)
+        if not any(line.startswith("+") for line in git("cherry", base, commit, cwd=main).splitlines()):
+            stop(f"{branch}, at {commit[:12]}, adds nothing to {base[:12]}: was it moved? Leave it out, or put it back")
+
+
 def not_its_own(main, out):
     """Why the worktree in the landing's directory OUT is not as freeze() made it, on the landing's branch; None
     where it is, or where none is there."""
@@ -1357,6 +1407,18 @@ def to_the_fork(main, tree, commit, url, push):
     say(f"vendor/qemu's {commit[:12]} " + (f"is on its fork's {branch}" if push else
                                            f"goes to its fork's {branch} right before the push"))
     return True
+
+
+def qemu_on_the_way(main, tree, base, tip):
+    """Refuses a landing one of whose commits, from BASE to TIP, names a commit of QEMU's that TIP's does not hold: it
+    goes nowhere with the landing, and a checkout of that commit, as a bisect makes, could not fetch its QEMU."""
+    here, last = Path(main) / "vendor/qemu", git("rev-parse", f"{tip}:vendor/qemu", cwd=tree, check=False).stdout.strip()
+    for commit in git("rev-list", "--reverse", "--full-history", f"{base}..{tip}", "--", "vendor/qemu", cwd=tree).split():
+        named = git("rev-parse", f"{commit}:vendor/qemu", cwd=tree, check=False)
+        if named.returncode == 0 and named.stdout.strip() != last and (not here.is_dir() or git(
+                "merge-base", "--is-ancestor", named.stdout.strip(), last, cwd=here, check=False).returncode != 0):
+            stop(f"{commit[:12]} names vendor/qemu's {named.stdout[:12]}, which the tip's {last[:12]} does not hold: "
+                 "nobody could build that commit", 1)
 
 
 def published(main, tree, plan, push=False):
@@ -1531,8 +1593,15 @@ def unchecked(tree, plan, tip, checked, done):
     return [name for name in plan.legs if name not in done or LEGS[name].cheap or name in came.legs]
 
 
+# The legs that every landing runs which asks for them: seconds each once built, where a lane's own run names other tests.
+ALWAYS = ("ctl-sources",)
+
+
 def leave_out(plan, skips):
     """PLAN without the legs that --skip names, each said with its reason."""
+    for leg in ALWAYS:
+        if leg in (x.partition("=")[0] for x in skips):
+            stop(f"--skip {leg}: it is never left out, as any change to a source of reims-ctl's can turn it red")
     for leg, _, why in (x.partition("=") for x in skips):
         if leg in plan.legs or (leg == "windows" and plan.windows):
             say(f"{leg}: skipped: {why}")
@@ -1563,6 +1632,8 @@ def commit_of(job, tree):
 def take_green(tree, plan, greens):
     """PLAN without the legs that --green names. A job that is not green, or ran other files, stops the landing."""
     for leg, _, job in (x.partition("=") for x in greens):
+        if leg in ALWAYS:
+            stop(f"--green {leg}: a landing runs it itself, as a job's record doesn't say which tests it ran")
         why = subprocess.run(["potluck", "why", job], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
         if not re.match(rf"job {re.escape(job)} (?:is |was )?succeeded", why):
             stop(f"--green {leg}={job}: potluck says {(why.splitlines() or ['nothing of it'])[0]!r}, not that it succeeded")
@@ -1672,11 +1743,13 @@ def call():
     checked = git("rev-parse", "--verify", f"{o.checked}^{{commit}}", cwd=main_checkout) if o.checked else None
     done = noted(main_checkout, checked) if checked else []
     out, base = freeze(repo, main_checkout, url, o.branches, after)
+    refuse_empty(repo, main_checkout, base, o.branches)
     landing = Landing(repo, out, o, base)
     tree = landing.tree
     say(f"frozen: {landing.head()} on {base[:12]}, {out}")
     plan = Plan(tree, base, landing.head())
     refuse_skip(tree, plan)
+    qemu_on_the_way(main_checkout, tree, base, landing.head())
     own = own_commits(main_checkout, base, [git("rev-parse", b, cwd=repo) for b in o.branches])
     untested = refuse_untested(own)
     tell_guards(guards(main_checkout, base, own), o.no_guard)
